@@ -303,6 +303,18 @@ struct ArchivesTests {
         #expect(try String(contentsOf: out.appendingPathComponent("secret.txt"), encoding: .utf8) == "s3cret")
     }
 
+    /// 7-Zip's errors include the archive's path, which must not make a broken archive look encrypted.
+    @Test func brokenArchiveInEncryptedFolderReportsTheError() throws {
+        let root = try makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("Encrypted Backups")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let archive = folder.appendingPathComponent("broken.zip")
+        try Data(repeating: 0x42, count: 512).write(to: archive)
+        #expect(throws: Archives.Failure.self) { try Archives.list(archive) }
+        #expect(throws: Archives.Failure.self) { try Archives.extractToFolder(archive) }
+    }
+
     /// Which characters a throwaway passphrase uses; it is generated per run, never written in the source.
     enum Phrase { case none, ascii, unicode }
 
