@@ -19,6 +19,31 @@ struct BrowserTabTests {
         return tab
     }
 
+    @Test func pagesWithoutFoldersDontTurnOffSearchingSubfoldersForGood() async throws {
+        let directory = try TestDirectory(), preferences = try TestPreferences()
+        let tab = BrowserTab(url: directory.url, settings: AppSettings(defaults: preferences.defaults))
+        #expect(tab.searchScope == .subfolders)
+        tab.navigate(to: BrowserTab.thisMacURL)
+        #expect(tab.searchScope == .folder)
+        tab.goBack()
+        #expect(tab.searchScope == .subfolders)
+        tab.searchScope = .folder
+        tab.navigate(to: directory.url.deletingLastPathComponent())
+        #expect(tab.searchScope == .folder, "a choice made in a folder stays")
+    }
+
+    @Test func hidingHiddenFilesDeselectsThem() async throws {
+        let directory = try TestDirectory(), preferences = try TestPreferences()
+        let settings = AppSettings(defaults: preferences.defaults)
+        settings.showHiddenFiles = true
+        let shown = try directory.file("a.txt"), hidden = try directory.file(".b")
+        let tab = BrowserTab(url: directory.url, settings: settings)
+        try await eventually { !tab.isLoading }
+        tab.selection = [shown, hidden]
+        settings.showHiddenFiles = false
+        #expect(tab.selection == [shown])
+    }
+
     @Test func navigationHistoryBackForwardAndBranching() throws {
         let a = try directory.folder("a"), b = try directory.folder("b"), c = try directory.folder("c")
         let tab = BrowserTab(url: directory.url)
@@ -100,6 +125,58 @@ struct BrowserTabTests {
         #expect(tab.visibleItems.map(\.name) == ["folder", "b.txt", "c.txt", "a.txt"])
         tab.sort = SortOrder(field: .kind)
         #expect(tab.visibleItems.map(\.name) == ["folder", "a.txt", "b.txt", "c.txt"])
+    }
+
+    /// A changed folder is sorted from the order already shown, and the selection is looked up by row.
+    @Test func aChangedFolderStaysSortedAndKeepsItsSelectionInOrder() async throws {
+        let c = try directory.file("c.txt"), a = try directory.file("a.txt"), e = try directory.file("e.txt")
+        let tab = try await loadedTab()
+        tab.selection = [e, a]
+        #expect(tab.selectedItems.map(\.name) == ["a.txt", "e.txt"])
+        try FileManager.default.removeItem(at: c)
+        let b = try directory.file("b.txt"), d = try directory.file("d.txt")
+        tab.reload()
+        try await eventually { !tab.isLoading }
+        #expect(tab.visibleItems.map(\.name) == ["a.txt", "b.txt", "d.txt", "e.txt"])
+        #expect(tab.selectedItems.map(\.name) == ["a.txt", "e.txt"])
+        tab.sort.ascending = false
+        #expect(tab.visibleItems.map(\.name) == ["e.txt", "d.txt", "b.txt", "a.txt"])
+        #expect(tab.selectedItems.map(\.name) == ["e.txt", "a.txt"])
+        #expect(tab.rows(of: [b, d, c], in: tab.visibleItems) == [1, 2])
+        #expect(tab.rows(of: [b, d], in: tab.visibleItems.reversed()) == [1, 2], "a list the tab no longer shows")
+        #expect(tab.rows(of: [a], in: tab.visibleItems.reversed()) == [0])
+    }
+
+    @Test func folderChangesRefreshWithoutShowingProgressOrLosingTheSelection() async throws {
+        let a = try directory.file("a.txt")
+        let tab = try await loadedTab()
+        tab.selection = [a]
+        try directory.file("b.txt")
+        for _ in 0..<50 { tab.folderChanged() }
+        #expect(!tab.isLoading)
+        try await eventually { tab.items.count == 2 }
+        // This change comes while the tab rests after the last listing.
+        try directory.file("c.txt")
+        tab.folderChanged()
+        try await eventually { tab.items.count == 3 }
+        #expect(!tab.isLoading && tab.selection == [a])
+    }
+
+    @Test func watcherTellsTheFolderItselfFromWhatIsDeeper() async throws {
+        let folder = try directory.folder("Café 文件")
+        try directory.folder("Café 文件/inner")
+        try await Task.sleep(for: .seconds(1)) // let the events for creating these pass
+        var changes: [Bool] = []
+        let watcher = DirectoryWatcher(directory: folder) { changes.append($0) }
+        defer { watcher.stop() }
+        try directory.file("Café 文件/inner/deep.txt")
+        try await Task.sleep(for: .seconds(1))
+        #expect(changes.isEmpty, "only a recursive search wants these")
+        watcher.includesDescendants = true
+        try directory.file("Café 文件/inner/deep2.txt")
+        try await eventually { changes == [false] }
+        try directory.file("Café 文件/direct.txt")
+        try await eventually { changes.last == true }
     }
 
     @Test func hiddenFilteringAndSelectedItemsUseTheVisibleListing() async throws {

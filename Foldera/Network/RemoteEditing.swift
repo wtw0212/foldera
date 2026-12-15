@@ -42,6 +42,8 @@ final class RemoteEditing {
         var failures = 0
         /// Relaunch recovery waits for the user before writing an old edit back to the server.
         var isRecovered = false
+        /// The copy was gone at the last look. Some editors delete a file and write it again to save it.
+        var isMissing = false
         var directory: URL { local.deletingLastPathComponent().deletingLastPathComponent() }
 
         /// Saved but not on the server yet.
@@ -126,13 +128,13 @@ final class RemoteEditing {
     func open(_ remote: URL) async throws -> URL {
         guard let endpoint = remote.remoteEndpoint else { throw RemoteError.failed(L10n.text("This address is missing a user name.")) }
         let remote = endpoint.url(path: remote.remotePath)
-        if let index = sessions.firstIndex(where: { $0.remote == remote && FileOperations.exists($0.local) }) {
-            let local = sessions[index].local
+        if let session = sessions.first(where: { $0.remote == remote && FileOperations.exists($0.local) }) {
+            try await refresh(session, endpoint: endpoint)
             // Explicitly reopening this file resumes its recovered edits, leaving other recoveries paused.
-            sessions[index].isRecovered = false
-            openFile(local)
+            if let index = sessions.firstIndex(where: { $0.local == session.local }) { sessions[index].isRecovered = false }
+            openFile(session.local)
             startWatching()
-            return local
+            return session.local
         }
         if let pending = opening[remote] {
             let local = try await pending.value
@@ -146,6 +148,26 @@ final class RemoteEditing {
         openFile(local)
         startWatching()
         return local
+    }
+
+    /// Brings an open copy up to date when the file has changed on the server: the next save would undo that change unseen.
+    /// Copies with unsent edits are left alone, and without a connection the copy at hand still opens.
+    /// Throws only when a link has taken the file's place, which `download` refuses too.
+    private func refresh(_ session: Session, endpoint: RemoteEndpoint) async throws {
+        guard let version = Version(of: session.local), version == session.uploadedVersion else { return }
+        let path = session.remote.remotePath
+        // Downloads and uploads both keep the modification date, in whole seconds.
+        guard let entry = try? await connections.read(endpoint, { try await $0.unfollowedEntry(at: path) }) else { return }
+        if entry.isSymlink { throw RemoteError.failed(L10n.text("Editing symbolic links on a server isn’t supported.")) }
+        guard entry.size != version.size || entry.modified.map({ Int64($0.timeIntervalSince1970) }) != version.modified / 1_000_000_000 else { return }
+        let fresh = session.directory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: fresh) }
+        guard (try? await connections.read(endpoint, { try await $0.download(path, to: fresh) { _ in } })) != nil else { return }
+        // Nothing may have been saved meanwhile.
+        guard Version(of: session.local) == version, let index = sessions.firstIndex(where: { $0.local == session.local }),
+              rename(fresh.path, session.local.path) == 0 else { return }
+        sessions[index].uploadedVersion = Version(of: session.local)
+        try? persist(sessions[index])
     }
 
     private func download(_ remote: URL, endpoint: RemoteEndpoint) async throws -> URL {
@@ -238,21 +260,28 @@ final class RemoteEditing {
                 sessions[index].retryAt = nil
                 sessions[index].failures = 0
                 try persist(sessions[index])
+                NotificationCenter.default.post(name: .remoteFolderChanged, object: nil, userInfo: ["url": RemoteTransfers.parent(of: session.remote)])
             } catch {
                 // The save stays pending: it's retried until it reaches the server. Each version is reported once.
                 let isNewFailure = session.failedVersion != version
                 sessions[index].failedVersion = version
                 sessions[index].failures += 1
-                sessions[index].retryAt = now.addingTimeInterval(min(60, retryDelay * pow(2, Double(sessions[index].failures - 1))))
+                // From now, not from the start of the round: timing out can take longer than the wait.
+                sessions[index].retryAt = Date().addingTimeInterval(min(60, retryDelay * pow(2, Double(sessions[index].failures - 1))))
                 if isNewFailure {
                     BrowserTab.present(RemoteError.failed(L10n.format("“%@” couldn’t be uploaded to the server yet: %@ Foldera keeps trying while it’s open.", session.local.lastPathComponent, error.localizedDescription)))
                 }
             }
         }
-        for session in sessions where !FileOperations.exists(session.local) {
-            try? FileManager.default.removeItem(at: session.directory)
+        for index in sessions.indices.reversed() {
+            let isMissing = !FileOperations.exists(sessions[index].local)
+            if isMissing, sessions[index].isMissing {
+                try? FileManager.default.removeItem(at: sessions[index].directory)
+                sessions.remove(at: index)
+            } else {
+                sessions[index].isMissing = isMissing
+            }
         }
-        sessions.removeAll { !FileOperations.exists($0.local) }
         if sessions.allSatisfy(\.isRecovered) { stopWatching() }
     }
 

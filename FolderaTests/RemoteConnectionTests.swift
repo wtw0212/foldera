@@ -626,6 +626,28 @@ struct SFTPLoginTests {
         #expect(sites.password(for: site) == "new")
     }
 
+    @Test func onlyAcceptedSecretsAreRemembered() async throws {
+        let preferences = try TestPreferences()
+        let sites = SFTPSites(defaults: preferences.defaults, secrets: MemorySecrets())
+        var site = SFTPSite()
+        site.host = "h"; site.username = "u"
+        sites.save(site)
+        let denied = RemoteError.authenticationFailed(site.endpoint.displayName)
+        for failure in [denied, RemoteError.notConnected("h")] {
+            let (login, _) = login(sites, results: [.failure(failure), .failure(denied), .failure(denied)]) { _ in .init(secret: "wrong", remember: true) }
+            await #expect(throws: failure) { _ = try await login.connect(site.endpoint) }
+            #expect(sites.password(for: site) == nil)
+        }
+        site.authentication = .privateKey
+        let directory = try TestDirectory()
+        site.keyPath = try directory.file("id_ed25519", contents: "key").path
+        sites.save(site)
+        let unreadable = RemoteError.unsupportedKey(site.keyPath)
+        let (keyLogin, _) = login(sites, results: [.failure(SFTPFileSystem.KeyNeedsPassphrase()), .failure(unreadable), .failure(unreadable)]) { _ in .init(secret: "wrong", remember: true) }
+        await #expect(throws: unreadable) { _ = try await keyLogin.connect(site.endpoint) }
+        #expect(sites.passphrase(for: site) == nil)
+    }
+
     @Test func unsavedServersAskAndGiveUpAfterThreeTries() async throws {
         let preferences = try TestPreferences()
         let sites = SFTPSites(defaults: preferences.defaults, secrets: MemorySecrets())

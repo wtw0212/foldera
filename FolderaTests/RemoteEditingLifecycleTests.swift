@@ -34,6 +34,38 @@ struct RemoteEditingLifecycleTests {
         manager.prepareToQuit()
     }
 
+    @Test func reopeningShowsTheServersChangesButKeepsUnsentEdits() async throws {
+        let cache = try TestDirectory(), remote = try TestDirectory(), endpoint = uniqueEndpoint()
+        installFakeServer(endpoint)
+        let file = try remote.file("page.html", contents: "old")
+        let editing = RemoteEditing(folder: cache.url, openFile: { _ in }, retryDelay: 60)
+        let local = try await editing.open(endpoint.url(path: file.path))
+        try "changed elsewhere".write(to: file, atomically: true, encoding: .utf8)
+        #expect(try await editing.open(endpoint.url(path: file.path)) == local)
+        #expect(try String(contentsOf: local, encoding: .utf8) == "changed elsewhere" && editing.pendingFiles.isEmpty)
+
+        try "mine, unsent".write(to: local, atomically: true, encoding: .utf8)
+        try "changed again".write(to: file, atomically: true, encoding: .utf8)
+        #expect(try await editing.open(endpoint.url(path: file.path)) == local)
+        #expect(try String(contentsOf: local, encoding: .utf8) == "mine, unsent")
+    }
+
+    @Test func reopeningRefusesALinkThatReplacedTheFileButWorksOffline() async throws {
+        let cache = try TestDirectory(), remote = try TestDirectory(), endpoint = uniqueEndpoint()
+        let server = installFakeServer(endpoint)
+        let file = try remote.file("page.html", contents: "old"), other = try remote.file("secret.txt", contents: "somewhere else")
+        var opened = 0
+        let editing = RemoteEditing(folder: cache.url, openFile: { _ in opened += 1 }, retryDelay: 60)
+        let local = try await editing.open(endpoint.url(path: file.path))
+        server.fail("list", with: RemoteError.failed("connection lost"))
+        #expect(try await editing.open(endpoint.url(path: file.path)) == local && opened == 2)
+
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.createSymbolicLink(at: file, withDestinationURL: other)
+        await #expect(throws: RemoteError.self) { try await editing.open(endpoint.url(path: file.path)) }
+        #expect(try String(contentsOf: local, encoding: .utf8) == "old" && opened == 2)
+    }
+
     @Test func symbolicLinksAreNotOpenedForEditing() async throws {
         let cache = try TestDirectory(), remote = try TestDirectory()
         let original = try remote.file("target.txt", contents: "KEEP")

@@ -92,7 +92,8 @@ nonisolated final class FakeRemoteFileSystem: RemoteFileSystem, @unchecked Senda
         try record("list")
         await beforeList?()
         guard fileManager.fileExists(atPath: path) else { throw RemoteError.notFound(RemotePath.name(of: path)) }
-        return try fileManager.contentsOfDirectory(atPath: path).map { try Self.entry(RemotePath.join(path, $0), followLinks: false) }
+        // An item another call removes meanwhile is left out, as on a real server.
+        return try fileManager.contentsOfDirectory(atPath: path).compactMap { try? Self.entry(RemotePath.join(path, $0), followLinks: false) }
     }
 
     func entry(at path: String) async throws -> RemoteEntry? {

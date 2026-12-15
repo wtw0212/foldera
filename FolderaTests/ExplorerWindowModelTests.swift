@@ -39,11 +39,13 @@ struct ExplorerWindowModelTests {
         model.duplicateActiveTab()
         let duplicate = model.activeTabID
         #expect(duplicate != first && model.primaryTab.url == BrowserTab.thisMacURL)
-        model.moveTab(duplicate, before: first)
+        model.moveTab(duplicate, to: first)
         #expect(model.tabs.map(\.id) == [duplicate, first] && model.activeTabID == duplicate)
-        model.moveTab(first, before: first)
-        model.moveTab(UUID(), before: first)
+        model.moveTab(first, to: first)
+        model.moveTab(UUID(), to: first)
         #expect(model.tabs.map(\.id) == [duplicate, first])
+        model.moveTab(duplicate, to: first)
+        #expect(model.tabs.map(\.id) == [first, duplicate], "a tab can become the last one")
     }
 
     @Test func secondaryPaneRetainsItsLocationWhenReopened() throws {

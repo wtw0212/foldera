@@ -4,13 +4,15 @@ import Foundation
 /// Watches direct children, or the whole tree while recursive search is active.
 final class DirectoryWatcher {
     var includesDescendants = false
-    private let directory: URL
+    /// The folder's real path with a trailing slash, the form FSEvents reports.
+    private let directory: String
     /// Called with `true` when the folder itself changed, `false` when only something deeper did.
     private let onChange: (_ direct: Bool) -> Void
     private var stream: FSEventStreamRef?
 
     init(directory: URL, onChange: @escaping (_ direct: Bool) -> Void) {
-        self.directory = Self.realPath(directory)
+        let path = Self.realPath(directory)
+        self.directory = path.hasSuffix("/") ? path : path + "/"
         self.onChange = onChange
         start()
     }
@@ -35,17 +37,16 @@ final class DirectoryWatcher {
             release: nil,
             copyDescription: nil
         )
-        let flags = UInt32(
-            kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer
-        )
+        // Events name the folder that changed, not each file, and arrive as C strings: the stream covers the whole tree,
+        // so a busy one (the home folder) sends thousands that only need a quick look.
         guard let stream = FSEventStreamCreate(
             nil,
             DirectoryWatcher.callback,
             &context,
-            [directory.path] as CFArray,
+            [directory] as CFArray,
             FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
             0.2,
-            flags
+            UInt32(kFSEventStreamCreateFlagNoDefer)
         ) else { return }
         FSEventStreamSetDispatchQueue(stream, .main)
         FSEventStreamStart(stream)
@@ -53,29 +54,26 @@ final class DirectoryWatcher {
     }
 
     /// FSEvents reports real paths (e.g. /private/tmp); `resolvingSymlinksInPath` would strip /private.
-    private static func realPath(_ url: URL) -> URL {
-        guard let resolved = realpath(url.path, nil) else { return url }
+    private static func realPath(_ url: URL) -> String {
+        guard let resolved = realpath(url.path, nil) else { return url.path }
         defer { free(resolved) }
-        return URL(fileURLWithPath: String(cString: resolved))
+        return String(cString: resolved)
     }
 
-    private func handle(paths: [String]) {
-        let watched = directory.path
-        let direct = paths.contains { path in
-            (path as NSString).deletingLastPathComponent == watched || path == watched
-        }
+    private func handle(_ paths: UnsafeBufferPointer<UnsafePointer<CChar>>) {
+        // Under heavy load FSEvents merges events into one for a folder above, so that counts as a change here too.
+        let direct = paths.contains { strncmp($0, directory, strlen($0)) == 0 }
         if direct { return onChange(true) }
-        let prefix = watched == "/" ? "/" : watched + "/"
-        if includesDescendants, paths.contains(where: { $0.hasPrefix(prefix) }) { onChange(false) }
+        if includesDescendants, !paths.isEmpty { onChange(false) }
     }
 
-    private static let callback: FSEventStreamCallback = { _, info, _, eventPaths, _, _ in
+    private static let callback: FSEventStreamCallback = { _, info, count, eventPaths, _, _ in
         guard let info else { return }
-        let paths = unsafeBitCast(eventPaths, to: NSArray.self) as? [String] ?? []
         let watcher = Unmanaged<DirectoryWatcher>.fromOpaque(info).takeUnretainedValue()
-        // The stream is scheduled on the main queue.
+        // The stream is scheduled on the main queue, so the paths are used only while the callback runs.
+        nonisolated(unsafe) let paths = UnsafeBufferPointer(start: eventPaths.assumingMemoryBound(to: UnsafePointer<CChar>.self), count: count)
         MainActor.assumeIsolated {
-            watcher.handle(paths: paths)
+            watcher.handle(paths)
         }
     }
 }

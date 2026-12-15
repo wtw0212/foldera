@@ -65,6 +65,7 @@ struct NavigationFeatureTests {
         #expect(CloudDrives.title(forStorageFolder: base.appendingPathComponent("OneDrive-Personal")) == "OneDrive - Personal")
         #expect(CloudDrives.title(forStorageFolder: base.appendingPathComponent("GoogleDrive-me@example.com")) == "Google Drive - me@example.com")
         #expect(CloudDrives.title(forStorageFolder: base.appendingPathComponent("Box-Box")) == "Box")
+        #expect(CloudDrives.title(forStorageFolder: base.appendingPathComponent("--")) == "--")
         #expect(CloudDrives.title(forStorageFolder: base.appendingPathComponent("Dropbox")) == "Dropbox")
     }
 

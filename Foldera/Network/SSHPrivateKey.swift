@@ -165,7 +165,8 @@ nonisolated enum SSHPrivateKey {
         var fields = DERReader(try outer.read(0x30))
         _ = try fields.read(0x02) // version
         let scalar = try fields.read(0x04)
-        // The curve is named or spelled out (macOS's ssh-keygen does that); the scalar's fixed width tells them apart.
+        // The curve is named or spelled out (macOS's ssh-keygen does that); the scalar's width tells them apart. It should be
+        // fixed, but ssh-keygen drops leading zeros, so half of its P-521 keys are a byte short.
         _ = try fields.optional(0xA0)
         let point = try fields.optional(0xA1).map { field in
             var bits = DERReader(field)
@@ -173,14 +174,14 @@ nonisolated enum SSHPrivateKey {
         }
         let key: NIOSSHPrivateKey, publicPoint: Data
         switch scalar.count {
-        case 32:
-            let ecKey = try P256.Signing.PrivateKey(rawRepresentation: scalar)
+        case 25...32:
+            let ecKey = try P256.Signing.PrivateKey(rawRepresentation: fixedWidth(scalar, 32))
             (key, publicPoint) = (NIOSSHPrivateKey(p256Key: ecKey), ecKey.publicKey.x963Representation)
-        case 48:
-            let ecKey = try P384.Signing.PrivateKey(rawRepresentation: scalar)
+        case 41...48:
+            let ecKey = try P384.Signing.PrivateKey(rawRepresentation: fixedWidth(scalar, 48))
             (key, publicPoint) = (NIOSSHPrivateKey(p384Key: ecKey), ecKey.publicKey.x963Representation)
-        case 66:
-            let ecKey = try P521.Signing.PrivateKey(rawRepresentation: scalar)
+        case 59...66:
+            let ecKey = try P521.Signing.PrivateKey(rawRepresentation: fixedWidth(scalar, 66))
             (key, publicPoint) = (NIOSSHPrivateKey(p521Key: ecKey), ecKey.publicKey.x963Representation)
         default:
             throw Unsupported()

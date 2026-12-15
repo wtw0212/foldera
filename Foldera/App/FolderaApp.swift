@@ -11,7 +11,7 @@ struct FolderaApp: App {
     var body: some Scene {
         Group {
             WindowGroup {
-                ExplorerWindow()
+                WindowWithModel(url: nil)
                     .environment(\.locale, L10n.locale)
             }
             .windowStyle(.hiddenTitleBar)
@@ -20,7 +20,7 @@ struct FolderaApp: App {
 
             // Archive windows open explicitly; restoring a nil scene value would open a duplicate folder window.
             WindowGroup(id: ArchiveWindows.id, for: URL.self) { $url in
-                ArchiveWindow(url: url)
+                WindowWithModel(url: url)
                     .environment(\.locale, L10n.locale)
             }
             .windowStyle(.hiddenTitleBar)
@@ -39,9 +39,10 @@ struct FolderaApp: App {
     }
 }
 
-/// An archive's window. Its model is made once and kept here: building it in the scene's closure made a new
-/// one (and a new folder load) every time SwiftUI re-ran that closure, and each load's result re-ran it again.
-private struct ArchiveWindow: View {
+/// A window of folders, or of an archive. Its model is made once and kept here: building it in the scene's closure made
+/// a new one (and a new folder load, kept in memory) every time SwiftUI re-ran that closure, such as on the first
+/// navigation. With an archive, each load's result re-ran it again.
+private struct WindowWithModel: View {
     let url: URL?
     @State private var model: ExplorerWindowModel?
 

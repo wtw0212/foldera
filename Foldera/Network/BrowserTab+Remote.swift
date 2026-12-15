@@ -27,24 +27,22 @@ extension BrowserTab {
         }
         let source = url.remotePath
         let destination = RemotePath.join(RemotePath.parent(of: source), trimmed)
-        runRemote { system, _ in
+        // Going to another folder, perhaps on another server, ends a rename too; what's selected there stays.
+        runRemote(on: url.remoteEndpoint) { system, _ in
             if try await system.entry(at: destination) != nil { throw RemoteError.alreadyExists(trimmed) }
             try await system.rename(source, to: destination)
             return destination
         } then: { endpoint, path in
-            self.selection = [endpoint.url(path: path)]
+            if self.visibleItems.contains(where: { $0.url == url }) { self.selection = [endpoint.url(path: path)] }
         }
     }
 
     func remoteDeleteSelection() {
         let items = selectedItems
         guard !items.isEmpty, Self.confirmRemoteDelete(items.map(\.name)) else { return }
-        runRemote { system, _ in
-            for item in items {
-                if let entry = try await system.unfollowedEntry(at: item.url.remotePath) {
-                    try await system.removeRecursively(entry)
-                }
-            }
+        let paths = Set(items.map(\.url.remotePath))
+        runRemote { system, directory in
+            try await system.removeRecursively(system.list(directory).filter { paths.contains($0.path) })
             return ""
         } then: { _, _ in
             self.selection = []
@@ -110,14 +108,16 @@ extension BrowserTab {
 
     /// Runs a server change for this folder, reloads, then `then` with what `body` returned.
     private func runRemote(
+        on endpoint: RemoteEndpoint? = nil,
         _ body: @escaping (any RemoteFileSystem, String) async throws -> String,
         then: @escaping (RemoteEndpoint, String) -> Void
     ) {
-        guard let endpoint = url.remoteEndpoint else { return }
-        let directory = url.remotePath
+        guard let endpoint = endpoint ?? url.remoteEndpoint else { return }
+        let origin = url, directory = url.remotePath
         Task {
             do {
                 let result = try await RemoteConnections.shared.perform(endpoint) { try await body($0, directory) }
+                guard url == origin else { return } // the tab shows another folder by now
                 // Selection first: the reload keeps whatever is selected when it starts.
                 then(endpoint, result)
                 reload()

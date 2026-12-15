@@ -43,8 +43,9 @@ nonisolated struct FileItem: Identifiable, Hashable, Sendable {
         self.size = isDirectory && !isPackage ? nil : values?.fileSize.map(Int64.init)
         self.dateModified = values?.contentModificationDate
         self.dateCreated = values?.creationDate
-        self.contentType = values?.contentType
-        self.kind = isDirectory && !isPackage ? "Folder" : TypeNames.name(of: contentType)
+        let type = TypeNames.shared(values?.contentType)
+        self.contentType = type.type
+        self.kind = isDirectory && !isPackage ? "Folder" : type.name
     }
 
     /// Name shown in the list; extensions are hidden like Windows unless the user turns them on.
@@ -62,22 +63,45 @@ nonisolated extension URL {
         if isRemote, let endpoint = remoteEndpoint { return endpoint.url(path: remotePath) }
         if let archiveLocation { return archiveLocation.url }
         guard isFileURL else { return self } // e.g. the "This Mac" page
-        return URL(fileURLWithPath: standardizedFileURL.path, isDirectory: false)
+        // Standardizing was the slowest part of listing a folder, so skip it for paths it wouldn't change.
+        let path = path
+        return URL(fileURLWithPath: Self.isStandardPath(path) ? path : standardizedFileURL.path, isDirectory: false)
+    }
+
+    /// Absolute, with no empty, "." or ".." component, and not in /private, whose links standardizing shortens.
+    private static func isStandardPath(_ path: String) -> Bool {
+        guard path.utf8.first == UInt8(ascii: "/"), !path.hasPrefix("/private") else { return false }
+        var length = 0, dots = 0
+        for byte in path.utf8.dropFirst() {
+            if byte == UInt8(ascii: "/") {
+                if length == dots, length < 3 { return false }
+                (length, dots) = (0, 0)
+            } else {
+                length += 1
+                if byte == UInt8(ascii: ".") { dots += 1 }
+            }
+        }
+        return length != dots || length > 2
     }
 }
 
-/// Localized type names ("PNG image", "Swift Source"), looked up once per type and shared by every item,
-/// which saves both the per-file lookup and a copy of the string per file.
+/// Types and their localized names ("PNG image", "Swift Source"), looked up once per type and shared by every item,
+/// which saves the per-file lookup and a copy per file. For types it doesn't know well, such as .docx, the system makes
+/// a new `UTType` for every file, each with its own copy of the type's name in every language.
 nonisolated enum TypeNames {
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var names: [String: String] = [:]
+    nonisolated(unsafe) private static var known: [String: (type: UTType, name: String)] = [:]
 
-    static func name(of type: UTType?) -> String {
-        guard let type else { return "File" }
-        if let cached = lock.withLock({ names[type.identifier] }) { return cached }
+    static func shared(_ type: UTType?) -> (type: UTType?, name: String) {
+        guard let type else { return (nil, "File") }
+        let identifier = type.identifier
+        if let cached = lock.withLock({ known[identifier] }) { return cached }
         let name = type.localizedDescription ?? "File"
-        lock.withLock { names[type.identifier] = name }
-        return name
+        return lock.withLock {
+            let entry = known[identifier] ?? (type, name) // another thread may have been first
+            known[identifier] = entry
+            return entry
+        }
     }
 }
 
@@ -85,20 +109,41 @@ nonisolated enum DirectoryLoader {
     /// Folders up to this size are read on one thread; larger ones are split across cores.
     static let parallelThreshold = 512
 
+    /// Reads this many items at a time. What the system prepares for each one takes more memory than the item itself,
+    /// and memory used for all of a large folder at once stays with the app afterwards.
+    static let batchSize = 1024
+
     static func load(_ directory: URL) async throws -> [FileItem] {
         try await Task.detached(priority: .userInitiated) {
-            let urls = try FileManager.default.contentsOfDirectory(
+            var failure: Error?
+            let enumerator = FileManager.default.enumerator(
                 at: directory,
                 includingPropertiesForKeys: FileItem.resourceKeys,
-                options: []
-            )
-            return items(for: urls)
+                options: .skipsSubdirectoryDescendants
+            ) { _, error in
+                failure = error
+                return false
+            }
+            guard let enumerator else { throw CocoaError(.fileReadUnknown, userInfo: [NSURLErrorKey: directory]) }
+            var items: [FileItem] = []
+            var isFinished = false
+            while !isFinished {
+                autoreleasepool {
+                    var urls: [URL] = []
+                    while urls.count < batchSize, let url = enumerator.nextObject() as? URL { urls.append(url) }
+                    items += Self.items(for: urls)
+                    isFinished = urls.count < batchSize
+                }
+            }
+            if let failure { throw failure }
+            return items
         }.value
     }
 
     static func items(for urls: [URL]) -> [FileItem] {
         guard urls.count > parallelThreshold else { return urls.map(FileItem.init(url:)) }
-        let chunks = min(ProcessInfo.processInfo.activeProcessorCount, 8)
+        // More than 4 threads mostly wait for each other: 8 use twice the CPU time and finish no sooner.
+        let chunks = min(ProcessInfo.processInfo.activeProcessorCount, 4)
         let chunkSize = (urls.count + chunks - 1) / chunks
         var parts = [[FileItem]](repeating: [], count: chunks)
         parts.withUnsafeMutableBufferPointer { buffer in

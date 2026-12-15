@@ -24,6 +24,17 @@ struct FileUndoTests {
         #expect(exists("b.txt") && !exists("a.txt"))
     }
 
+    @Test func caseOnlyRenameUndoAndRedo() throws {
+        let a = root.appendingPathComponent("a.txt")
+        let b = try FileOperations.rename(a, to: "A.txt")
+        let undo = FileUndo()
+        undo.record(.renamed(from: a, to: b), name: "Rename")
+        #expect(undo.undo() == nil)
+        #expect(try fm.contentsOfDirectory(atPath: root.path).contains("a.txt"))
+        #expect(undo.redo() == nil)
+        #expect(try fm.contentsOfDirectory(atPath: root.path).contains("A.txt"))
+    }
+
     @Test func moveUndoPutsItemBack() async throws {
         let result = await FileTransfers.shared.run(.move, [root.appendingPathComponent("a.txt")], into: root.appendingPathComponent("dest"))
         #expect(exists("dest/a.txt"))

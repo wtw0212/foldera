@@ -70,6 +70,19 @@ struct RemoteBrowsingTests {
         #expect(tab.visibleItems.isEmpty && tab.selection.isEmpty)
     }
 
+    /// Going elsewhere ends a rename, which then belongs to the server the tab has left.
+    @Test func aRenameFinishedAfterLeavingGoesToItsOwnServer() async throws {
+        let endpoint = uniqueEndpoint(), other = uniqueEndpoint(), directory = try TestDirectory(), preferences = try TestPreferences()
+        let server = installFakeServer(endpoint), otherServer = installFakeServer(other)
+        let file = try directory.file("a.txt"), kept = try directory.file("folder/kept.txt")
+        let tab = try await remoteTab(endpoint, directory, preferences: preferences)
+        tab.navigate(to: other.url(path: directory.path("folder").path), selecting: [other.url(path: kept.path)])
+        tab.commitRename(of: endpoint.url(path: file.path), to: "b.txt")
+        try await eventually { FileOperations.exists(directory.path("b.txt")) && !tab.isLoading }
+        #expect(server.operations.contains("rename") && !otherServer.operations.contains("rename"))
+        #expect(tab.selection == [other.url(path: kept.path)])
+    }
+
     @Test func remoteSearchFiltersAndHiddenSelectionsUseTheCurrentListing() async throws {
         let endpoint = uniqueEndpoint(), directory = try TestDirectory(), preferences = try TestPreferences()
         installFakeServer(endpoint)
@@ -219,7 +232,14 @@ struct RemoteBrowsingTests {
         try FileManager.default.removeItem(at: pending)
         await waiting.uploadChanges()
 
+        // An editor may delete the file just before writing it again.
         try FileManager.default.removeItem(at: local)
+        await editing.uploadChanges()
+        try Data("v4".utf8).write(to: local)
+        await editing.uploadChanges()
+        #expect(try String(contentsOf: remote, encoding: .utf8) == "v4" && editing.sessions.count == 1)
+        try FileManager.default.removeItem(at: local)
+        await editing.uploadChanges()
         await editing.uploadChanges()
         #expect(editing.sessions.isEmpty)
         await #expect(throws: RemoteError.self) { try await editing.open(try #require(URL(string: "sftp://nouser/x"))) }

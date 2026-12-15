@@ -11,6 +11,8 @@ final class FileClipboard {
 
     private(set) var cutURLs: Set<URL> = []
     @ObservationIgnored private var cutChangeCount: Int?
+    /// The cut being moved by a paste that hasn't finished.
+    @ObservationIgnored private var movingChangeCount: Int?
     let pasteboard: NSPasteboard
 
     init(pasteboard: NSPasteboard) { self.pasteboard = pasteboard }
@@ -47,6 +49,9 @@ final class FileClipboard {
         guard !urls.isEmpty else { return TransferResult() }
         if cutChangeCount == pasteboard.changeCount {
             let changeCount = pasteboard.changeCount
+            guard movingChangeCount != changeCount else { return TransferResult() } // pasted twice
+            movingChangeCount = changeCount
+            defer { if movingChangeCount == changeCount { movingChangeCount = nil } }
             let result = await FileTransfers.shared.run(.move, urls, into: directory)
             FileUndo.shared.record(FileChange(result, kind: .move), name: "Move")
             finishMove(result, urls: urls, changeCount: changeCount)

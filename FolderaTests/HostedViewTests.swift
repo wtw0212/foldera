@@ -111,6 +111,88 @@ struct HostedViewTests {
         #expect(table.rowInColumns(at: NSPoint(x: table.columnsMaxX + 1, y: 10)) == -1)
     }
 
+    @Test func hidingTheLastColumnKeepsRowsClickable() async throws {
+        let directory = try TestDirectory(), preferences = try TestPreferences()
+        try directory.file("note.txt")
+        let tab = BrowserTab(url: directory.url, settings: AppSettings(defaults: preferences.defaults))
+        try await eventually { !tab.isLoading }
+        tab.columns.toggle(.size)
+        let host = TestHost(list(tab))
+        try await eventually { host.descendants(FileTableView.self).first?.numberOfRows == 1 }
+        let table = try #require(host.descendants(FileTableView.self).first)
+        #expect(table.tableColumns.last?.isHidden == true)
+        #expect(table.rowInColumns(at: NSPoint(x: 20, y: 10)) == 0)
+        #expect(table.rowInColumns(at: NSPoint(x: table.columnsMaxX + 1, y: 10)) == -1)
+    }
+
+    /// The view keeps its rows while a name is edited, so its data must not change under it either.
+    @Test(arguments: [false, true])
+    func aFolderChangingDuringARenameShowsUpOnceTheRenameEnds(icons: Bool) async throws {
+        let directory = try TestDirectory()
+        let a = try directory.file("a.txt"), b = try directory.file("b.txt"), c = try directory.file("c.txt")
+        let tab = BrowserTab(url: directory.url)
+        try await eventually { !tab.isLoading }
+        tab.selection = [c]
+        let content = { icons ? AnyView(self.grid(tab, mode: .largeIcons)) : AnyView(self.list(tab)) }
+        let host = TestHost(content())
+        let rows = {
+            icons ? host.descendants(FileCollectionView.self).first.map { $0.numberOfItems(inSection: 0) }
+                : host.descendants(FileTableView.self).first.map(\.numberOfRows)
+        }
+        try await eventually { rows() == 3 }
+        let shown = {
+            icons ? (host.descendants(FileCollectionView.self).first?.delegate as? FileGridView.Coordinator)?.items.count
+                : (host.descendants(FileTableView.self).first?.delegate as? FileListView.Coordinator)?.items.count
+        }
+        // A new view takes the focus a moment later, which would end the edit.
+        try await eventually { host.window.firstResponder is FileTableView || host.window.firstResponder is FileCollectionView }
+        if icons { (host.descendants(FileCollectionView.self).first?.delegate as? FileGridView.Coordinator)?.beginEditing(at: 0) }
+        else { (host.descendants(FileTableView.self).first?.delegate as? FileListView.Coordinator)?.beginEditing(row: 0) }
+        #expect(host.window.firstResponder is NSText, "editing the first name")
+        try FileManager.default.removeItem(at: a)
+        try FileManager.default.removeItem(at: b)
+        tab.reload()
+        try await eventually { tab.items.count == 1 }
+        host.view.rootView = content()
+        host.view.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(rows() == 3 && shown() == 3)
+        host.window.makeFirstResponder(nil)
+        try await eventually { rows() == 1 && shown() == 1 }
+        let selected = icons ? host.descendants(FileCollectionView.self).first?.selectionIndexPaths.map(\.item)
+            : host.descendants(FileTableView.self).first.map { Array($0.selectedRowIndexes) }
+        #expect(selected == [0] && tab.selection == [c])
+    }
+
+    /// ⌘↑ and Back work while a name is edited.
+    @Test(arguments: [false, true])
+    func goingToAnotherFolderDuringARenameFinishesItAndShowsThatFolder(icons: Bool) async throws {
+        let directory = try TestDirectory()
+        let folder = try directory.folder("folder"), file = try directory.file("folder/a.txt")
+        for name in ["x.txt", "y.txt"] { try directory.file(name) }
+        let tab = BrowserTab(url: folder)
+        try await eventually { !tab.isLoading }
+        let content = { icons ? AnyView(self.grid(tab, mode: .largeIcons)) : AnyView(self.list(tab)) }
+        let host = TestHost(content())
+        let shown = {
+            icons ? (host.descendants(FileCollectionView.self).first?.delegate as? FileGridView.Coordinator)?.items.count
+                : (host.descendants(FileTableView.self).first?.delegate as? FileListView.Coordinator)?.items.count
+        }
+        try await eventually { shown() == 1 && (host.window.firstResponder is FileTableView || host.window.firstResponder is FileCollectionView) }
+        if icons { (host.descendants(FileCollectionView.self).first?.delegate as? FileGridView.Coordinator)?.beginEditing(at: 0) }
+        else { (host.descendants(FileTableView.self).first?.delegate as? FileListView.Coordinator)?.beginEditing(row: 0) }
+        let editor = try #require(host.window.firstResponder as? NSText)
+        editor.string = "renamed.txt"
+        tab.goUp()
+        host.view.rootView = content()
+        host.view.layoutSubtreeIfNeeded()
+        try await eventually { !tab.isLoading && tab.items.count == 3 && !(host.window.firstResponder is NSText) }
+        host.view.rootView = content()
+        try await eventually { shown() == 3 }
+        #expect(!FileOperations.exists(file) && FileOperations.exists(directory.path("folder/renamed.txt")))
+        #expect(tab.selection.map(\.lastPathComponent) == ["folder"], "the folder it came from")
+    }
+
     @Test func reorderedColumnsKeepInlineRenameAndPersistTheirWidths() async throws {
         let directory = try TestDirectory(), preferences = try TestPreferences()
         let file = try directory.file("note.txt")
@@ -167,6 +249,22 @@ struct HostedViewTests {
         model.primaryTab.navigate(to: directory.path("missing"))
         try await eventually { model.primaryTab.loadError != nil }
         #expect(host.view.fittingSize.height > 0)
+    }
+
+    @Test func openingTheSecondPaneKeepsTheFocusInTheFirst() async throws {
+        let directory = try TestDirectory(), preferences = try TestPreferences()
+        let settings = AppSettings(defaults: preferences.defaults)
+        let model = ExplorerWindowModel(url: directory.url, settings: settings)
+        let host = TestHost(ExplorerWindow(model: model, settings: settings))
+        try await eventually { host.window.firstResponder is FileTableView }
+        model.toggleDualPane()
+        try await eventually { host.descendants(FileTableView.self).count == 2 }
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(model.focusedPane == .primary)
+        model.focusedPane = .secondary
+        model.activeTab.requestListFocus()
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(model.focusedPane == .secondary)
     }
 
     @Test func swipeOverlayDrawsDirectionAndProgressAndClearsAfterAFlash() async throws {

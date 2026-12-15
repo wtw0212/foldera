@@ -15,6 +15,13 @@ struct RemoteTransfers {
         var replace = false
     }
 
+    /// How far one item got: a move can still fail once its copy is in place.
+    private struct Outcome {
+        var isInPlace = false
+        var isMoved = false
+        var error: Error?
+    }
+
     func run(_ kind: FileTransfer.Kind, _ sources: [URL], into directory: URL) async -> TransferResult {
         let directory = directory.normalizedFileURL
         let sources = sources.map(\.normalizedFileURL)
@@ -43,8 +50,11 @@ struct RemoteTransfers {
     private func plan(_ kind: FileTransfer.Kind, _ sources: [URL], into directory: URL) async throws -> [Job] {
         let resolver = conflicts(kind, directory)
         var jobs: [Job] = []
+        // As in FileTransfers: the same name from several folders.
+        var reserved: Set<String> = []
         var listings: [URL: [String: RemoteEntry]] = [:]
-        for source in sources {
+        let taken = try await inParallel(sources) { try await exists(Self.child(directory, Self.name(of: $0))) }
+        for (source, isTaken) in zip(sources, taken) {
             let name = Self.name(of: source)
             let sameFolder = Self.parent(of: source) == directory
             if sameFolder && kind == .move { continue }
@@ -68,15 +78,18 @@ struct RemoteTransfers {
             }
             var job = Job(source: source, sourceEntry: entry, destination: Self.child(directory, name))
             if sameFolder {
-                job.destination = try await uniqueURL(named: name, in: directory, copySuffix: true)
-            } else if try await exists(job.destination) {
+                job.destination = try await uniqueURL(named: name, in: directory, copySuffix: true, reserved: reserved)
+            } else if reserved.contains(name.lowercased()) {
+                job.destination = try await uniqueURL(named: name, in: directory, copySuffix: false, reserved: reserved)
+            } else if isTaken {
                 switch resolver.resolve(name: name, remaining: sources.count) {
                 case .replace: job.replace = true
-                case .keepBoth: job.destination = try await uniqueURL(named: name, in: directory, copySuffix: false)
+                case .keepBoth: job.destination = try await uniqueURL(named: name, in: directory, copySuffix: false, reserved: reserved)
                 case .skip: continue
                 case .cancel: throw CopyEngine.Cancelled()
                 }
             }
+            reserved.insert(Self.name(of: job.destination).lowercased())
             jobs.append(job)
         }
         return jobs
@@ -102,35 +115,18 @@ struct RemoteTransfers {
             for job in jobs where !isServerMove(kind, job) { total += try await size(of: job, progress: progress) }
             transfer.startProgress(totalBytes: total)
             let counter = ByteCounter(progress: progress)
-            for job in jobs {
-                if progress.isCancelled { throw CopyEngine.Cancelled() }
-                progress.setCurrentName(Self.name(of: job.source))
-                let serverMove = isServerMove(kind, job)
-                if serverMove {
-                    try await commit(job.source, to: job.destination, replacing: job.replace, isStaging: false)
-                } else {
-                    // Copy under a hidden temporary name, then swap it into place. A failed or cancelled transfer
-                    // leaves no partial item, and a replaced item is only removed once the new one is in place.
-                    // Local staging belongs to a private directory, so failed exclusive creation
-                    // cannot make cleanup delete a colliding public path.
-                    let localStaging = job.destination.isRemote ? nil : try FileManager.default.url(
-                        for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: job.destination, create: true)
-                    let staging = if let localStaging { localStaging.appendingPathComponent("payload") } else { try await stagingURL(for: job.destination) }
-                    defer { if let localStaging { try? FileManager.default.removeItem(at: localStaging) } }
-                    do {
-                        try await copy(job, to: staging, counter: counter, moving: kind == .move)
-                        try await commit(staging, to: job.destination, replacing: job.replace, isStaging: true)
-                    } catch {
-                        if staging.isRemote { await discard(staging) }
-                        throw error
-                    }
+            var waiting = jobs[...]
+            while let first = waiting.first {
+                let batch = Array(goesAlone(first) ? waiting.prefix(1) : waiting.prefix { !goesAlone($0) })
+                waiting = waiting.dropFirst(batch.count)
+                let outcomes = try await inParallel(batch, limit: Self.filesAtOnce) { await carryOut($0, kind, counter: counter) }
+                for (job, outcome) in zip(batch, outcomes) where outcome.isInPlace {
+                    result.results.append(job.destination)
+                    if kind == .move { result.consumedCutSources.append(job.source) }
+                    if outcome.isMoved { result.completedSources.append(job.source) }
                 }
-                result.results.append(job.destination)
-                if kind == .move {
-                    result.consumedCutSources.append(job.source)
-                    if !serverMove { try await remove(job.source) }
-                    result.completedSources.append(job.source)
-                }
+                let errors = outcomes.compactMap(\.error)
+                if let error = errors.first(where: { !($0 is CopyEngine.Cancelled) }) ?? errors.first { throw error }
             }
         } catch {
             result.error = error
@@ -143,6 +139,51 @@ struct RemoteTransfers {
             NotificationCenter.default.post(name: .remoteFolderChanged, object: nil, userInfo: ["url": folder])
         }
         return result
+    }
+
+    /// Files picked on their own go several at a time, like those of a folder. A folder does that itself, and a copy on this
+    /// Mac reports its progress from where the ones before it ended.
+    private func goesAlone(_ job: Job) -> Bool {
+        guard job.source.isRemote || job.destination.isRemote else { return true }
+        return job.sourceEntry?.isDirectory ?? ((try? job.source.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true)
+    }
+
+    /// Copies or moves one item. A failure also cancels the transfer, which stops the items being copied at the same time.
+    private func carryOut(_ job: Job, _ kind: FileTransfer.Kind, counter: ByteCounter) async -> Outcome {
+        var outcome = Outcome()
+        do {
+            if counter.progress.isCancelled { throw CopyEngine.Cancelled() }
+            counter.progress.setCurrentName(Self.name(of: job.source))
+            let serverMove = isServerMove(kind, job)
+            if serverMove {
+                try await commit(job.source, to: job.destination, replacing: job.replace, isStaging: false)
+            } else {
+                // Copy under a hidden temporary name, then swap it into place. A failed or cancelled transfer
+                // leaves no partial item, and a replaced item is only removed once the new one is in place.
+                // Local staging belongs to a private directory, so failed exclusive creation
+                // cannot make cleanup delete a colliding public path.
+                let localStaging = job.destination.isRemote ? nil : try FileManager.default.url(
+                    for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: job.destination, create: true)
+                let staging = if let localStaging { localStaging.appendingPathComponent("payload") } else { try await stagingURL(for: job.destination) }
+                defer { if let localStaging { try? FileManager.default.removeItem(at: localStaging) } }
+                do {
+                    try await copy(job, to: staging, counter: counter, moving: kind == .move)
+                    try await commit(staging, to: job.destination, replacing: job.replace, isStaging: true)
+                } catch {
+                    if staging.isRemote { await discard(staging) }
+                    throw error
+                }
+            }
+            outcome.isInPlace = true
+            if kind == .move {
+                if !serverMove { try await remove(job.source) }
+                outcome.isMoved = true
+            }
+        } catch {
+            outcome.error = error
+            counter.progress.cancel()
+        }
+        return outcome
     }
 
     /// Moves `item` to `destination`, replacing what's there without ever losing it: see
@@ -173,6 +214,9 @@ struct RemoteTransfers {
 
     // MARK: Copying
 
+    /// Files copied at the same time; each needs several round trips, whatever its size.
+    private static let filesAtOnce = 8
+
     private func copy(_ job: Job, to destination: URL, counter: ByteCounter, moving: Bool) async throws {
         let source = job.source
         switch (source.isRemote, destination.isRemote) {
@@ -193,21 +237,35 @@ struct RemoteTransfers {
 
     private func upload(_ source: URL, to destination: URL, counter: ByteCounter, moving: Bool) async throws {
         let endpoint = try Self.endpoint(destination)
-        let values = try source.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-        if values.isSymbolicLink == true, (try? source.resolvingSymlinksInPath().resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true {
-            if moving {
-                throw RemoteError.failed(L10n.format("Foldera can’t move the linked folder “%@” between file systems.", Self.name(of: source)))
+        var folders: [(source: URL, path: String)] = [], files: [(source: URL, path: String)] = []
+        func add(_ source: URL, _ path: String) throws {
+            if try isDirectoryLink(source) {
+                if moving {
+                    throw RemoteError.failed(L10n.format("Foldera can’t move the linked folder “%@” between file systems.", Self.name(of: source)))
+                }
+                return // Linked folders aren't followed, so a link loop can't upload forever.
             }
-            return // Linked folders aren't followed, so a link loop can't upload forever.
+            if try source.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true {
+                folders.append((source, path))
+            } else {
+                files.append((source, path))
+            }
         }
-        if values.isDirectory == true {
-            try await connections.perform(endpoint) { try await $0.makeDirectory(destination.remotePath) }
-            let children = try FileManager.default.contentsOfDirectory(at: source, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            for child in children {
-                try await upload(child, to: Self.child(destination, child.lastPathComponent), counter: counter, moving: moving)
+        try add(source, destination.remotePath)
+        while !folders.isEmpty {
+            let level = folders
+            folders = []
+            _ = try await inParallel(level.map(\.path)) { path in
+                try await connections.perform(endpoint) { try await $0.makeDirectory(path) }
             }
-        } else {
-            try await connections.perform(endpoint) { try await $0.upload(source, to: destination.remotePath, written: counter.add) }
+            for folder in level {
+                for child in try FileManager.default.contentsOfDirectory(at: folder.source, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]) {
+                    try add(child, RemotePath.join(folder.path, child.lastPathComponent))
+                }
+            }
+        }
+        _ = try await inParallel(files, limit: Self.filesAtOnce) { file in
+            try await connections.perform(endpoint) { try await $0.upload(file.source, to: file.path, written: counter.add) }
         }
     }
 
@@ -226,14 +284,27 @@ struct RemoteTransfers {
             }
             return
         }
+        var files = [(path: entry.path, local: destination)]
         if entry.isDirectory {
-            try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
-            let children = try await connections.read(endpoint) { try await $0.list(entry.path) }
-            for child in children {
-                try await download(child, from: endpoint, to: destination.appendingPathComponent(child.name), counter: counter, moving: moving)
+            files = []
+            var folders = [entry.path: destination]
+            for (folder, items) in try await connections.read(endpoint, { try await $0.levels(of: entry) }).joined() {
+                guard let local = folders[folder.path] else { continue }
+                try FileManager.default.createDirectory(at: local, withIntermediateDirectories: false)
+                for item in items {
+                    let target = local.appendingPathComponent(item.name)
+                    if item.isRealDirectory {
+                        folders[item.path] = target
+                    } else if !item.isDirectory {
+                        files.append((item.path, target))
+                    } else if moving {
+                        throw RemoteError.failed(L10n.format("Foldera can’t move the linked folder “%@” between file systems.", item.name))
+                    }
+                }
             }
-        } else {
-            try await connections.perform(endpoint) { try await $0.download(entry.path, to: destination, written: counter.add) }
+        }
+        _ = try await inParallel(files, limit: Self.filesAtOnce) { file in
+            try await connections.perform(endpoint) { try await $0.download(file.path, to: file.local, written: counter.add) }
         }
     }
 
@@ -302,11 +373,11 @@ struct RemoteTransfers {
         }
     }
 
-    private func uniqueURL(named name: String, in directory: URL, copySuffix: Bool) async throws -> URL {
+    private func uniqueURL(named name: String, in directory: URL, copySuffix: Bool, reserved: Set<String>) async throws -> URL {
         guard let endpoint = directory.remoteEndpoint else {
-            return FileOperations.uniqueURL(named: name, in: directory, copySuffix: copySuffix)
+            return FileOperations.uniqueURL(named: name, in: directory, copySuffix: copySuffix, reserved: reserved)
         }
-        let path = try await connections.read(endpoint) { try await $0.uniquePath(named: name, in: directory.remotePath, copySuffix: copySuffix) }
+        let path = try await connections.read(endpoint) { try await $0.uniquePath(named: name, in: directory.remotePath, copySuffix: copySuffix, reserved: reserved) }
         return endpoint.url(path: path)
     }
 
@@ -348,6 +419,7 @@ nonisolated final class ByteCounter: @unchecked Sendable {
     var total: Int64 { lock.withLock { bytes } }
 
     @Sendable func add(_ count: Int) throws {
+        try Task.checkCancellation() // another file of the same folder failed
         let total = lock.withLock {
             bytes += Int64(count)
             return bytes

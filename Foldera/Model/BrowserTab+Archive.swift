@@ -185,7 +185,8 @@ extension BrowserTab {
 }
 
 /// Copies of archive items taken out for thumbnails, the Details pane and Quick Look, kept for the session.
-/// Requests that arrive together (a folder's thumbnails) are taken out in one 7-Zip run.
+/// Requests that arrive together (a folder's thumbnails) are taken out in one 7-Zip run, and those that arrive during
+/// a run wait for the next one: a solid archive is unpacked from its start every time.
 final class ArchivePreviews {
     static let shared = ArchivePreviews()
 
@@ -216,7 +217,7 @@ final class ArchivePreviews {
         guard let archive = url.archiveLocation?.archive else { return nil }
         return await withCheckedContinuation { continuation in
             waiting[url, default: []].append(continuation)
-            guard !(queued[archive]?.contains(url) ?? false) else { return }
+            guard waiting[url]?.count == 1 else { return } // already asked for
             let first = queued[archive] == nil
             queued[archive, default: []].append(url)
             if first {
@@ -229,16 +230,18 @@ final class ArchivePreviews {
     }
 
     private func flush(_ archive: URL) async {
-        let urls = queued.removeValue(forKey: archive) ?? []
-        let callbacks = urls.map { waiting.removeValue(forKey: $0) ?? [] }
-        let signature = try? ArchiveSignature(archive)
-        let extracted = await Task.detached { try? ArchiveDirectory.extractToTemporaryFolder(urls) }.value
-        let unchanged = signature != nil && signature == (try? ArchiveSignature(archive))
-        for (index, url) in urls.enumerated() {
-            let file = unchanged ? extracted?[index] : nil
-            if let file, let signature { files[url] = CachedFile(file: file, signature: signature) }
-            for continuation in callbacks[index] { continuation.resume(returning: file) }
+        while let urls = queued[archive], !urls.isEmpty {
+            queued[archive] = []
+            let signature = try? ArchiveSignature(archive)
+            let extracted = await Task.detached { try? ArchiveDirectory.extractToTemporaryFolder(urls) }.value
+            let unchanged = signature != nil && signature == (try? ArchiveSignature(archive))
+            for (index, url) in urls.enumerated() {
+                let file = unchanged ? extracted?[index] : nil
+                if let file, let signature { files[url] = CachedFile(file: file, signature: signature) }
+                for continuation in waiting.removeValue(forKey: url) ?? [] { continuation.resume(returning: file) }
+            }
         }
+        queued[archive] = nil
     }
 
     /// For Quick Look: takes out whatever isn't ready yet, with progress and the password prompt.

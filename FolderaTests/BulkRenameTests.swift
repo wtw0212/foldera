@@ -25,6 +25,11 @@ struct BulkRenameTests {
         #expect(BulkRename.newNames(for: items(["IMG_01.png"]), rule: rule) == ["IMG_01.png"])
     }
 
+    @Test func itemsInARenamedFolderAreFoundWhateverTheCaseOfTheirPath() {
+        let problems = BulkRename.problems(for: items(["Photos", "photos/a.txt", "Other/b.txt"]), newNames: ["Pictures", "c.txt", "d.txt"])
+        #expect(problems.keys.sorted() == [1])
+    }
+
     @Test func addTextBeforeAndAfter() {
         var rule = BulkRenameRule()
         rule.mode = .add
@@ -59,6 +64,22 @@ struct BulkRenameTests {
     @Test func flagsDuplicatesAndInvalidNames() {
         let problems = BulkRename.problems(for: items(["a.txt", "b.txt", "c.txt"]), newNames: ["same.txt", "same.txt", "bad/name"])
         #expect(problems.keys.sorted() == [0, 1, 2])
+    }
+
+    /// Both renames can't be applied: once the folder has moved, the item's new path no longer exists.
+    @Test func flagsItemsInsideAFolderThatIsAlsoRenamed() {
+        let nested = items(["dir/sub/file.txt", "dir", "dirt.txt"])
+        #expect(BulkRename.problems(for: nested, newNames: ["new.txt", "dir2", "dirt2.txt"]).keys.sorted() == [0])
+        #expect(BulkRename.problems(for: nested, newNames: ["file.txt", "dir2", "dirt.txt"]).isEmpty)
+        #expect(BulkRename.problems(for: nested, newNames: ["new.txt", "dir", "dirt.txt"]).isEmpty)
+    }
+
+    @Test func flagsNamesTakenByABrokenLinkAndBlankNames() throws {
+        let directory = try TestDirectory()
+        let file = try directory.file("a.txt")
+        try FileManager.default.createSymbolicLink(at: directory.path("b.txt"), withDestinationURL: directory.path("missing"))
+        #expect(BulkRename.problems(for: [.init(url: file)], newNames: ["b.txt"]).count == 1)
+        #expect(BulkRename.problems(for: [.init(url: file)], newNames: ["\n\t"]).count == 1)
     }
 
     @Test func swapsNamesSafely() throws {

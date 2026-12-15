@@ -120,7 +120,7 @@ final class FileTableView: NSTableView {
 
     /// Right edge of the last visible column; the empty area beyond it isn't part of any row.
     var columnsMaxX: CGFloat {
-        numberOfColumns > 0 ? rect(ofColumn: numberOfColumns - 1).maxX : bounds.width
+        tableColumns.lastIndex { !$0.isHidden }.map { rect(ofColumn: $0).maxX } ?? bounds.width
     }
 
     /// The row under `point`, or -1 in the empty space right of the columns (Explorer behavior).

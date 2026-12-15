@@ -2,7 +2,7 @@ import SwiftUI
 
 /// One explorer window, laid out like Windows 11 File Explorer.
 struct ExplorerWindow: View {
-    @State private var model = ExplorerWindowModel()
+    @State private var model: ExplorerWindowModel
     @State private var settings = AppSettings.shared
     @State private var clipboard = FileClipboard.shared
     @State private var diskAccess = DiskAccess.shared
@@ -10,7 +10,7 @@ struct ExplorerWindow: View {
     @State private var swipe = SwipeFeedback()
     @Environment(\.openWindow) private var openWindow
 
-    init(model: ExplorerWindowModel = ExplorerWindowModel(), settings: AppSettings = .shared, swipe: SwipeFeedback = SwipeFeedback()) {
+    init(model: ExplorerWindowModel, settings: AppSettings = .shared, swipe: SwipeFeedback = SwipeFeedback()) {
         _model = State(initialValue: model)
         _settings = State(initialValue: settings)
         _swipe = State(initialValue: swipe)
@@ -57,7 +57,6 @@ struct ExplorerWindow: View {
             StatusBar(tab: tab)
         }
         .background(Theme.mica.swiftUI)
-        .background(VisualEffectBackground())
         .background(
             NavigationGestures(
                 feedback: swipe,
@@ -121,8 +120,12 @@ struct ExplorerWindow: View {
                     .frame(minWidth: 240, maxWidth: .infinity)
             }
         } else {
-            fileList(model.primaryTab, pane: .primary)
+            filePane(model.primaryTab, .primary)
         }
+    }
+
+    private func filePane(_ tab: BrowserTab, _ pane: ExplorerWindowModel.Pane) -> FilePane {
+        FilePane(model: model, tab: tab, pane: pane, settings: settings, clipboard: clipboard, swipe: swipe)
     }
 
     private func dualPane(_ tab: BrowserTab, _ pane: ExplorerWindowModel.Pane) -> some View {
@@ -153,11 +156,22 @@ struct ExplorerWindow: View {
             }
             .hint(tab.url.path)
             Rectangle().fill(Theme.divider.swiftUI).frame(height: 1)
-            fileList(tab, pane: pane)
+            filePane(tab, pane)
         }
     }
+}
 
-    private func fileList(_ tab: BrowserTab, pane: ExplorerWindowModel.Pane) -> some View {
+/// One pane's listing. A view of its own so that selecting files updates only the list: in the window's body, each click
+/// also laid out the toolbar and the address bar again.
+private struct FilePane: View {
+    let model: ExplorerWindowModel
+    let tab: BrowserTab
+    let pane: ExplorerWindowModel.Pane
+    let settings: AppSettings
+    let clipboard: FileClipboard
+    let swipe: SwipeFeedback
+
+    var body: some View {
         let onFocus = { if model.focusedPane != pane { model.focusedPane = pane } }
         return Group {
             if tab.isNetwork {
@@ -170,7 +184,7 @@ struct ExplorerWindow: View {
                     onFocus: onFocus
                 )
             } else if tab.viewMode == .details {
-                detailsList(tab, onFocus: onFocus)
+                detailsList(onFocus: onFocus)
             } else {
                 FileGridView(
                     tab: tab,
@@ -183,12 +197,13 @@ struct ExplorerWindow: View {
                     focusToken: tab.focusListToken,
                     openInNewTab: { model.newTab(url: $0) },
                     openInBackgroundTab: { model.newTab(url: $0, activate: false) },
-                    onFocus: onFocus
+                    onFocus: onFocus,
+                    takesFocus: takesFocus
                 )
             }
         }
         .overlay(alignment: .top) {
-            if let message = emptyMessage(tab) {
+            if let message = emptyMessage {
                 Text(message)
                     .font(Theme.font)
                     .foregroundStyle(Theme.secondaryText.swiftUI)
@@ -206,7 +221,7 @@ struct ExplorerWindow: View {
         }
     }
 
-    private func detailsList(_ tab: BrowserTab, onFocus: @escaping () -> Void) -> some View {
+    private func detailsList(onFocus: @escaping () -> Void) -> some View {
         FileListView(
             tab: tab,
             items: tab.visibleItems,
@@ -220,11 +235,14 @@ struct ExplorerWindow: View {
             isSearchResults: tab.isSearchActive || tab.isRecent,
             openInNewTab: { model.newTab(url: $0) },
             openInBackgroundTab: { model.newTab(url: $0, activate: false) },
-            onFocus: onFocus
+            onFocus: onFocus,
+            takesFocus: takesFocus
         )
     }
 
-    private func emptyMessage(_ tab: BrowserTab) -> String? {
+    private var takesFocus: Bool { !model.isDualPane || model.focusedPane == pane }
+
+    private var emptyMessage: String? {
         guard !tab.isPage else { return nil }
         if let error = tab.loadError { return error }
         guard !tab.isLoading, !tab.isSearching, tab.visibleItems.isEmpty else { return nil }
@@ -370,17 +388,4 @@ private struct StatusBar: View {
         guard !selected.isEmpty, selected.allSatisfy({ !$0.isNavigable }) else { return nil }
         return selected.reduce(0) { $0 + ($1.size ?? 0) }
     }
-}
-
-/// Behind-window blur under the Mica tint.
-private struct VisualEffectBackground: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.material = .underWindowBackground
-        view.blendingMode = .behindWindow
-        view.state = .followsWindowActiveState
-        return view
-    }
-
-    func updateNSView(_ view: NSVisualEffectView, context: Context) {}
 }

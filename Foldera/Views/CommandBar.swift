@@ -37,9 +37,9 @@ struct CommandBar: View {
             IconButton(symbol: "rename_regular", help: tab.selection.count > 1 ? L10n.format("rename.items.help", tab.selection.count) : L10n.text("Rename (F2)")) {
                 tab.beginRename()
             }
-            .disabled(!tab.hasSelection || tab.isInsideArchive)
+            .disabled(!tab.canRename)
             ShareButton(urls: tab.selectedItems.map(\.url))
-                .disabled(!tab.hasSelection || tab.isInsideArchive)
+                .disabled(!tab.hasSelection || tab.isInsideArchive || tab.isRemote)
             IconButton(symbol: "delete_regular", help: L10n.text("Delete (⌘⌫)")) { tab.trashSelection() }
                 .disabled(!tab.hasSelection || tab.isInsideArchive)
 

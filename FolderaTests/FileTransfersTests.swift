@@ -28,6 +28,37 @@ struct FileTransfersTests {
         #expect(result.moved.first?.from == source.normalizedFileURL)
     }
 
+    /// A link to the folder is still the same folder: no conflict with the item itself.
+    @Test func aLinkToTheSameFolderCountsAsTheSameFolder() async throws {
+        let directory = try TestDirectory()
+        let file = try directory.file("real/file.txt")
+        let link = directory.path("link"), errors = ErrorCollector()
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: directory.path("real"))
+        let moved = await FileTransfers.shared.run(.move, [file], into: link)
+        #expect(moved.results.isEmpty && moved.error == nil && FileOperations.exists(file))
+        let copied = await FileTransfers.shared.run(.copy, [file], into: link)
+        #expect(copied.error == nil && errors.errors.isEmpty && copied.results.map(\.lastPathComponent) == ["file - Copy.txt"])
+    }
+
+    @Test func pipesAreRefusedInsteadOfWaitingForever() throws {
+        let directory = try TestDirectory()
+        #expect(mkfifo(directory.path("pipe").path, 0o600) == 0)
+        #expect(throws: (any Error).self) {
+            try CopyEngine.copyExclusively(directory.path("pipe"), to: directory.path("copy"), progress: TransferProgress(), baseBytes: 0)
+        }
+    }
+
+    /// Search results can hold items with the same name from different folders.
+    @Test(arguments: [FileTransfer.Kind.copy, .move])
+    func itemsWithTheSameNameAreAllKept(kind: FileTransfer.Kind) async throws {
+        let directory = try TestDirectory()
+        let sources = [try directory.file("a/report.pdf", contents: "A"), try directory.file("b/Report.pdf", contents: "B")]
+        let errors = ErrorCollector()
+        let result = await FileTransfers.shared.run(kind, sources, into: try directory.folder("dest"))
+        #expect(result.error == nil && errors.errors.isEmpty && result.results.map(\.lastPathComponent) == ["report.pdf", "Report (2).pdf"])
+        #expect(try result.results.map { try String(contentsOf: $0, encoding: .utf8) } == ["A", "B"])
+    }
+
     @Test func moveIntoSameFolderDoesNothing() async {
         let result = await FileTransfers.shared.run(.move, [root.appendingPathComponent("file.txt")], into: root)
         #expect(result.results.isEmpty)

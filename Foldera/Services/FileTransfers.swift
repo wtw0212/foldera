@@ -134,21 +134,26 @@ final class FileTransfers {
         // Plan: pick destination names and ask about conflicts.
         var plan: [PlanItem] = []
         let conflicts = ConflictResolver(kind: kind, destination: directory)
+        // Search results can hold the same name from several folders; a later one must not replace an earlier one.
+        var reserved: Set<String> = []
         for source in sources {
-            let sameFolder = source.deletingLastPathComponent().normalizedFileURL == directory
+            let sameFolder = FileOperations.isSameDirectory(source.deletingLastPathComponent(), directory)
             if sameFolder && kind == .move { continue }
             var destination = directory.appendingPathComponent(source.lastPathComponent)
             var replaceExisting = false
             if sameFolder {
-                destination = FileOperations.uniqueURL(named: source.lastPathComponent, in: directory, copySuffix: true)
+                destination = FileOperations.uniqueURL(named: source.lastPathComponent, in: directory, copySuffix: true, reserved: reserved)
+            } else if reserved.contains(source.lastPathComponent.lowercased()) {
+                destination = FileOperations.uniqueURL(named: source.lastPathComponent, in: directory, reserved: reserved)
             } else if FileOperations.exists(destination) {
                 switch conflicts.resolve(name: source.lastPathComponent, remaining: sources.count) {
                 case .replace: replaceExisting = true
-                case .keepBoth: destination = FileOperations.uniqueURL(named: source.lastPathComponent, in: directory)
+                case .keepBoth: destination = FileOperations.uniqueURL(named: source.lastPathComponent, in: directory, reserved: reserved)
                 case .skip: continue
                 case .cancel: return TransferResult(error: CopyEngine.Cancelled())
                 }
             }
+            reserved.insert(destination.lastPathComponent.lowercased())
             plan.append(Self.planItem(kind, source: source, destination: destination, replaceExisting: replaceExisting))
         }
         guard !plan.isEmpty else { return empty }

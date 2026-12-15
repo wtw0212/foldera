@@ -83,7 +83,13 @@ final class BrowserTab: Identifiable {
     private var forwardStack: [URL] = []
     @ObservationIgnored private var watcher: DirectoryWatcher?
     @ObservationIgnored private var loadTask: Task<Void, Never>?
+    /// Keeps the listing of the archive shown here in memory.
+    @ObservationIgnored private var archiveListing: ArchiveCatalog.Listing? {
+        didSet { if let oldValue, oldValue !== archiveListing { ArchiveCatalog.shared.keep(oldValue) } }
+    }
     @ObservationIgnored private var visibleCache: (key: VisibleKey, items: [FileItem])?
+    /// Each item's row in `visibleCache`, built when first needed.
+    @ObservationIgnored private var visibleRows: [URL: Int]?
     private var itemsVersion = 0
     @ObservationIgnored private var searchTask: Task<Void, Never>?
     @ObservationIgnored private var searchRefreshTask: Task<Void, Never>?
@@ -96,6 +102,10 @@ final class BrowserTab: Identifiable {
     @ObservationIgnored nonisolated(unsafe) private var hiddenFilesObserver: NSObjectProtocol?
 
     deinit {
+        // A search would otherwise walk the rest of its tree for a tab that's gone.
+        searchTask?.cancel()
+        loadTask?.cancel()
+        if let archiveListing { ArchiveCatalog.shared.keep(archiveListing) }
         if let remoteChangeObserver { NotificationCenter.default.removeObserver(remoteChangeObserver) }
         if let disconnectObserver { NotificationCenter.default.removeObserver(disconnectObserver) }
         if let hiddenFilesObserver { NotificationCenter.default.removeObserver(hiddenFilesObserver) }
@@ -128,8 +138,12 @@ final class BrowserTab: Identifiable {
         hiddenFilesObserver = NotificationCenter.default.addObserver(forName: .hiddenFilesChanged, object: nil, queue: .main) { [weak self] note in
             let changed = note.object as? AppSettings
             MainActor.assumeIsolated {
-                guard let self, changed === self.settings, self.isSearchActive else { return }
-                self.scheduleSearch()
+                guard let self, changed === self.settings else { return }
+                if self.isSearchActive {
+                    self.scheduleSearch()
+                } else if !self.selection.isEmpty {
+                    self.selection.formIntersection(self.visibleItems.map(\.url)) // commands never act on items out of sight
+                }
             }
         }
     }
@@ -174,7 +188,26 @@ final class BrowserTab: Identifiable {
     var canSearchRecursively: Bool { !isPage && !isRemote && !isRecent && !isInsideArchive }
     var searchReachedLimit: Bool { canSearchRecursively && searchResults.count >= FileSearch.maxResults }
 
-    var selectedItems: [FileItem] { visibleItems.filter { selection.contains($0.url) } }
+    var selectedItems: [FileItem] {
+        let items = visibleItems
+        return rows(of: selection, in: items).map { items[$0] }
+    }
+
+    /// The rows of `urls` in `items`, the list a view shows. Several views ask on every click, so look the URLs up
+    /// instead of checking every item.
+    func rows(of urls: Set<URL>, in items: [FileItem]) -> IndexSet {
+        guard !urls.isEmpty else { return [] }
+        guard items == visibleItems else { return IndexSet(items.indices.filter { urls.contains(items[$0].url) }) }
+        let rows = cachedRows()
+        return IndexSet(urls.compactMap { rows[$0] }.sorted())
+    }
+
+    private func cachedRows() -> [URL: Int] {
+        if let visibleRows { return visibleRows }
+        let rows = Dictionary((visibleCache?.items ?? []).enumerated().map { ($1.url, $0) }, uniquingKeysWith: { first, _ in first })
+        visibleRows = rows
+        return rows
+    }
 
     private struct VisibleKey: Equatable {
         let version: Int
@@ -191,24 +224,40 @@ final class BrowserTab: Identifiable {
 
         let source = isSearchActive ? searchResults : items
         var result = key.showHidden ? source : source.filter { !$0.isHidden }
-        let sort = key.sort
-        if isRecent && keepsRecentOrder {
-            visibleCache = (key, result)
-            return result
-        }
-        result.sort { a, b in
-            if a.isNavigable != b.isNavigable { return a.isNavigable }
-            let order: ComparisonResult = switch sort.field {
-            case .name: a.name.localizedStandardCompare(b.name)
-            case .dateModified: Self.compare(a.dateModified ?? .distantPast, b.dateModified ?? .distantPast)
-            case .kind: a.kind.localizedStandardCompare(b.kind)
-            case .size: Self.compare(a.size ?? -1, b.size ?? -1)
-            }
-            let resolved = order == .orderedSame ? a.name.localizedStandardCompare(b.name) : order
-            return sort.ascending ? resolved == .orderedAscending : resolved == .orderedDescending
+        if !(isRecent && keepsRecentOrder) {
+            if visibleCache?.key.sort.field == sort.field { result = inShownOrder(result) }
+            result = Self.sorted(result, by: sort)
         }
         visibleCache = (key, result)
+        visibleRows = nil
         return result
+    }
+
+    /// Puts items already listed in their current order, with new ones at the end. After a small change the list is then
+    /// nearly sorted, which takes a fraction of the comparisons.
+    private func inShownOrder(_ items: [FileItem]) -> [FileItem] {
+        guard let visibleCache, !visibleCache.items.isEmpty else { return items }
+        let rows = cachedRows()
+        var shown = [FileItem?](repeating: nil, count: visibleCache.items.count), added: [FileItem] = []
+        for item in items {
+            if let row = rows[item.url], shown[row] == nil { shown[row] = item } else { added.append(item) }
+        }
+        return shown.compactMap { $0 } + added
+    }
+
+    /// Sorts row numbers rather than items, which are costly to move around.
+    private static func sorted(_ items: [FileItem], by sort: SortOrder) -> [FileItem] {
+        items.indices.sorted { a, b in
+            if items[a].isNavigable != items[b].isNavigable { return items[a].isNavigable }
+            let order: ComparisonResult = switch sort.field {
+            case .name: .orderedSame
+            case .dateModified: compare(items[a].dateModified ?? .distantPast, items[b].dateModified ?? .distantPast)
+            case .kind: items[a].kind == items[b].kind ? .orderedSame : items[a].kind.localizedStandardCompare(items[b].kind)
+            case .size: compare(items[a].size ?? -1, items[b].size ?? -1)
+            }
+            let resolved = order == .orderedSame ? items[a].name.localizedStandardCompare(items[b].name) : order
+            return sort.ascending ? resolved == .orderedAscending : resolved == .orderedDescending
+        }.map { items[$0] }
     }
 
     // MARK: Navigation
@@ -273,12 +322,28 @@ final class BrowserTab: Identifiable {
         if isSearchActive { scheduleSearch(quiet: true) }
     }
 
+    /// The folder itself changed. A log or a download can change it many times a second, and listing a large folder is
+    /// slow, so wait for the listing in progress and then rest for 30 times as long as it took, up to 5 seconds.
+    func folderChanged() {
+        guard refreshTask == nil else { return } // it hasn't listed yet, so it will see this change too
+        refreshTask = Task { [weak self] in
+            await self?.loadTask?.value
+            if let next = self?.nextRefresh { try? await Task.sleep(until: next) }
+            guard let self, !Task.isCancelled else { return }
+            self.refreshTask = nil
+            self.load(selecting: self.selection.union(self.selectAfterLoad), quiet: true)
+            if self.searchScope == .subfolders { self.searchTreeChanged() } else if self.isSearchActive { self.scheduleSearch(quiet: true) }
+        }
+    }
+
     /// Something below the searched folder changed. Busy trees (e.g. `~/Library/Containers`) change constantly, so
-    /// search again at most every few seconds, and without touching the list unless the results differ.
+    /// search again at most every few seconds, once the search in progress is done, and without touching the list unless
+    /// the results differ.
     private func searchTreeChanged() {
-        guard isSearchActive, canSearchRecursively, searchScope == .subfolders, !isSearching, searchRefreshTask == nil else { return }
+        guard isSearchActive, canSearchRecursively, searchScope == .subfolders, searchRefreshTask == nil else { return }
         searchRefreshTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(5))
+            await self?.searchTask?.value
             guard let self, !Task.isCancelled else { return }
             self.searchRefreshTask = nil
             self.scheduleSearch(quiet: true)
@@ -363,6 +428,7 @@ final class BrowserTab: Identifiable {
 
     private func move(to destination: URL, selecting: Set<URL>) {
         isRestoringView = true
+        let couldSearchRecursively = canSearchRecursively
         url = destination
         keepsRecentOrder = true
         let mode = FolderViewModes.mode(for: destination, defaults: settings.defaults)
@@ -372,16 +438,28 @@ final class BrowserTab: Identifiable {
         columns = details.columns
         isRestoringView = false
         clearSearch()
-        if !canSearchRecursively { searchScope = .folder }
+        if !canSearchRecursively {
+            searchScope = .folder
+        } else if !couldSearchRecursively {
+            searchScope = .subfolders
+        }
         selection = []
         items = []
         itemsVersion += 1
+        visibleCache = nil
+        visibleRows = nil
         load(selecting: selecting)
     }
 
-    private func load(selecting: Set<URL>) {
+    /// A `quiet` load refreshes the list without showing progress.
+    private func load(selecting: Set<URL>, quiet: Bool = false) {
         selectAfterLoad = selecting
         let target = url
+        if !target.isInArchive { archiveListing = nil }
+        if target != watcherURL {
+            refreshTask?.cancel()
+            refreshTask = nil
+        }
         if isPage {
             // Not a folder: ThisMacView and NetworkView show their own content.
             loadTask?.cancel()
@@ -404,13 +482,14 @@ final class BrowserTab: Identifiable {
             watcherURL = nil
         } else if watcher == nil || watcherURL != target {
             watcher = DirectoryWatcher(directory: target) { [weak self] direct in
-                if direct { self?.reload() } else { self?.searchTreeChanged() }
+                if direct { self?.folderChanged() } else { self?.searchTreeChanged() }
             }
             watcher?.includesDescendants = isSearchActive && searchScope == .subfolders
             watcherURL = target
         }
         loadTask?.cancel()
-        isLoading = true
+        if !quiet { isLoading = true }
+        let started = ContinuousClock.now
         loadTask = Task { [weak self] in
             do {
                 let loaded = target.isRemote ? try await RemoteDirectory.load(target)
@@ -418,6 +497,7 @@ final class BrowserTab: Identifiable {
                     : try await DirectoryLoader.load(target)
                 guard let self, !Task.isCancelled, self.url == target else { return }
                 self.apply(loaded)
+                self.nextRefresh = .now + min((ContinuousClock.now - started) * 30, .seconds(5))
             } catch let needed as Archives.PasswordRequired {
                 guard let self, !Task.isCancelled, self.url == target else { return }
                 // The names are encrypted: ask, then list again. Cancelling goes back where the user came from.
@@ -440,16 +520,19 @@ final class BrowserTab: Identifiable {
     }
 
     @ObservationIgnored private var watcherURL: URL?
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var nextRefresh = ContinuousClock.now
 
     private func apply(_ loaded: [FileItem]) {
+        archiveListing = url.archiveLocation.flatMap { ArchiveCatalog.shared.listing(of: $0.archive) }
         lastLoadError = nil
         isLoading = false
         if loaded != items {
             items = loaded
             itemsVersion += 1
         }
-        let present = Set(loaded.map(\.url))
         let wanted = selectAfterLoad.isEmpty ? selection : selectAfterLoad
+        let present = wanted.isEmpty ? [] : Set(loaded.map(\.url))
         selection = isSearchActive ? wanted : wanted.intersection(present)
         selectAfterLoad = []
         if (isRemote || isInsideArchive) && isSearchActive { scheduleSearch() }
@@ -472,8 +555,7 @@ final class BrowserTab: Identifiable {
         if url == networkURL { return "Network" }
         if url == recentURL { return "Recent" }
         if let endpoint = url.remoteEndpoint {
-            let port = endpoint.port == RemoteEndpoint.defaultPort ? "" : ":\(endpoint.port)"
-            return "sftp://\(endpoint.username)@\(endpoint.host)\(port)\(url.remotePath)"
+            return "sftp://\(endpoint.displayName)\(url.remotePath)"
         }
         if let location = url.archiveLocation { return location.displayPath }
         return url.path

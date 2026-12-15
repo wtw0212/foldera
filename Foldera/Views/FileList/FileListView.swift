@@ -18,6 +18,8 @@ struct FileListView: NSViewRepresentable {
     let openInNewTab: (URL) -> Void
     let openInBackgroundTab: (URL) -> Void
     var onFocus: () -> Void = {}
+    /// Whether a list that just appeared takes the keyboard focus. The other pane's mustn't.
+    var takesFocus = true
 
     private typealias Column = FileColumn
 
@@ -88,6 +90,9 @@ struct FileListView: NSViewRepresentable {
 
         let tabChanged = coordinator.tabID != tab.id
         coordinator.tabID = tab.id
+        // Going to another folder ends a rename, as a click elsewhere does: until then the old folder's items stay.
+        let endsRename = coordinator.folder != tab.url && coordinator.isRenaming
+        coordinator.folder = tab.url
         if table.rowHeight != rowHeight { table.rowHeight = rowHeight }
         coordinator.syncing {
             let locationID = NSUserInterfaceItemIdentifier(Column.location.rawValue)
@@ -109,42 +114,28 @@ struct FileListView: NSViewRepresentable {
             }
         }
         for column in table.tableColumns {
-            if let field = Column(rawValue: column.identifier.rawValue) {
+            if let field = Column(rawValue: column.identifier.rawValue), column.title != field.title {
                 column.title = field.title
-            }
-        }
-        table.headerView?.needsDisplay = true
-
-        let presentation = Coordinator.Presentation(showExtensions: showExtensions, cutURLs: cutURLs, localeIdentifier: locale.identifier)
-        if tabChanged || coordinator.items != items || coordinator.presentation != presentation {
-            coordinator.items = items
-            coordinator.presentation = presentation
-            coordinator.reloadPreservingEdits()
-            if tabChanged { table.scroll(.zero) }
-        }
-
-        coordinator.syncing {
-            let descriptor = NSSortDescriptor(key: sort.field.rawValue, ascending: sort.ascending)
-            if table.sortDescriptors.first != descriptor {
-                table.sortDescriptors = [descriptor]
                 table.headerView?.needsDisplay = true
             }
-            let rows = IndexSet(items.indices.filter { selection.contains(items[$0].url) })
-            if table.selectedRowIndexes != rows {
-                table.selectRowIndexes(rows, byExtendingSelection: false)
-                if let first = rows.first { table.scrollRowToVisible(first) }
-            }
         }
 
-        if coordinator.focusToken != focusToken || tabChanged {
-            coordinator.focusToken = focusToken
+        coordinator.nextPresentation = Coordinator.Presentation(showExtensions: showExtensions, cutURLs: cutURLs, localeIdentifier: locale.identifier)
+        if tabChanged { table.scroll(.zero) }
+        coordinator.refresh(reload: tabChanged)
+
+        if tabChanged ? takesFocus : endsRename || coordinator.focusToken != focusToken {
             DispatchQueue.main.async { table.window?.makeFirstResponder(table) }
         }
+        coordinator.focusToken = focusToken
 
         if let request = renameRequest, request.id != coordinator.handledRename {
-            if let row = items.firstIndex(where: { $0.url == request.url }) {
+            if items.contains(where: { $0.url == request.url }) {
                 coordinator.handledRename = request.id
-                DispatchQueue.main.async { coordinator.beginEditing(row: row) }
+                DispatchQueue.main.async {
+                    guard let row = coordinator.items.firstIndex(where: { $0.url == request.url }) else { return }
+                    coordinator.beginEditing(row: row)
+                }
             }
         }
     }
@@ -162,18 +153,21 @@ struct FileListView: NSViewRepresentable {
         weak var table: FileTableView?
         var items: [FileItem] = []
         var presentation = Presentation()
+        var nextPresentation = Presentation()
         var tabID: UUID?
+        var folder: URL?
         var focusToken = -1
         var handledRename: UUID?
 
         private var isSyncing = false
         private let renamer = InlineRenamer()
+        var isRenaming: Bool { renamer.isEditing }
 
         override init() {
             super.init()
             renamer.onFinish = { [weak self] in
                 guard let self, let table = self.table else { return }
-                self.syncing { table.reloadData() }
+                self.refresh(reload: true)
                 table.window?.makeFirstResponder(table)
             }
         }
@@ -186,9 +180,27 @@ struct FileListView: NSViewRepresentable {
             isSyncing = false
         }
 
-        func reloadPreservingEdits() {
-            guard !renamer.isEditing else { return }
-            syncing { table?.reloadData() }
+        /// Shows the parent's items and selection. The table keeps its rows while a name is edited, so `items` must
+        /// keep matching them; this runs again once the edit ends.
+        func refresh(reload: Bool) {
+            guard !renamer.isEditing, let table, let parent else { return }
+            if reload || items != parent.items || presentation != nextPresentation {
+                items = parent.items
+                presentation = nextPresentation
+                syncing { table.reloadData() }
+            }
+            syncing {
+                let descriptor = NSSortDescriptor(key: parent.sort.field.rawValue, ascending: parent.sort.ascending)
+                if table.sortDescriptors.first != descriptor {
+                    table.sortDescriptors = [descriptor]
+                    table.headerView?.needsDisplay = true
+                }
+                let rows = parent.tab.rows(of: parent.selection, in: items)
+                if table.selectedRowIndexes != rows {
+                    table.selectRowIndexes(rows, byExtendingSelection: false)
+                    if let first = rows.first { table.scrollRowToVisible(first) }
+                }
+            }
         }
 
         // MARK: Data source

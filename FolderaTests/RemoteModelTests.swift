@@ -20,6 +20,21 @@ struct RemoteURLTests {
         #expect(try #require(URL(string: "sftp://u@h")).remotePath == "/")
     }
 
+    /// A saved site can hold any text as its host; making its address must not crash.
+    @Test(arguments: ["::1", "2001:db8::1", "fe80::1%en0", "my nas", "a/b", "host:22", "x?y#z", "100%", "a@b", "nas.local", "nas_1"])
+    func anyHostRoundTripsThroughItsURL(host: String) {
+        let endpoint = RemoteEndpoint(host: host, port: 2222, username: "me")
+        #expect(endpoint.url(path: "/home/x").remoteEndpoint == endpoint && endpoint.url(path: "/home/x").remotePath == "/home/x")
+        #expect(RemoteEndpoint(host: "[\(host)]", port: 2222, username: "me") == endpoint)
+    }
+
+    @Test(arguments: ["::1", "2001:db8::1", "nas.local"], [22, 2222])
+    func shownAddressesCanBeTypedBack(host: String, port: Int) {
+        let endpoint = RemoteEndpoint(host: host, port: port, username: "me")
+        #expect(URL(string: BrowserTab.editableAddress(of: endpoint.url(path: "/srv")))?.remoteEndpoint == endpoint)
+        #expect(RemoteEndpoint(host: "::1", port: 2222, username: "me").displayName == "me@[::1]:2222")
+    }
+
     @Test func remotePathsNeverEscapeTheRoot() {
         #expect(RemotePath.normalize("") == "/")
         #expect(RemotePath.normalize("a//b/../c/.") == "/a/c")

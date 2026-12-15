@@ -195,14 +195,18 @@ struct SFTPLogin {
             return try await connectWithKey(site, endpoint: endpoint, hostKey: hostKey)
         }
         var password = site.flatMap(sites.password(for:))
+        // Remembered only once the server has accepted it.
+        var typed: Answer?
         for attempt in 0..<Self.maxAttempts {
             if password == nil {
                 guard let answer = ask(.password(endpoint, retry: attempt > 0)) else { throw CancellationError() }
                 password = answer.secret
-                if let site, answer.remember { sites.setPassword(answer.secret, for: site) }
+                typed = answer
             }
             do {
-                return try await connect(endpoint, .password(password ?? ""), hostKey)
+                let system = try await connect(endpoint, .password(password ?? ""), hostKey)
+                if let site, let typed, typed.remember { sites.setPassword(typed.secret, for: site) }
+                return system
             } catch RemoteError.authenticationFailed(let server) {
                 if attempt == Self.maxAttempts - 1 { throw RemoteError.authenticationFailed(server) }
                 if let site { sites.setPassword(nil, for: site) }
@@ -221,18 +225,21 @@ struct SFTPLogin {
             throw RemoteError.failed(L10n.format("Foldera couldn’t read the key file “%@”.", path))
         }
         var passphrase = sites.passphrase(for: site)
+        var typed: Answer?
         for attempt in 0..<Self.maxAttempts {
             do {
-                return try await connect(endpoint, .privateKey(key, path: path, passphrase: passphrase), hostKey)
+                let system = try await connect(endpoint, .privateKey(key, path: path, passphrase: passphrase), hostKey)
+                if let typed { sites.setPassphrase(typed.remember ? typed.secret : nil, for: site) }
+                return system
             } catch is SFTPFileSystem.KeyNeedsPassphrase {
                 guard let answer = ask(.passphrase(path: path, retry: attempt > 0 || passphrase != nil)) else { throw CancellationError() }
                 passphrase = answer.secret
-                if answer.remember { sites.setPassphrase(answer.secret, for: site) }
+                typed = answer
             } catch RemoteError.unsupportedKey(let keyPath) where passphrase != nil && attempt < Self.maxAttempts - 1 {
                 // A wrong passphrase looks like an unreadable key.
                 guard let answer = ask(.passphrase(path: keyPath, retry: true)) else { throw CancellationError() }
                 passphrase = answer.secret
-                if answer.remember { sites.setPassphrase(answer.secret, for: site) }
+                typed = answer
             }
         }
         throw RemoteError.unsupportedKey(path)

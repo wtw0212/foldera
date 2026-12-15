@@ -106,6 +106,8 @@ nonisolated enum CopyEngine {
         guard lstat(source.path, &info) == 0 else { throw posixError() }
         let isDirectory = info.st_mode & S_IFMT == S_IFDIR
         let isLink = info.st_mode & S_IFMT == S_IFLNK
+        // Opening a pipe would wait forever for someone to write to it.
+        guard isDirectory || isLink || info.st_mode & S_IFMT == S_IFREG else { throw POSIXError(.ENOTSUP) }
         if isDirectory { try FileOperations.rejectCopyIntoSource(source, to: destination) }
         let sourceFD = open(source.path, O_RDONLY | (isLink ? O_SYMLINK : O_NOFOLLOW))
         guard sourceFD >= 0 else { throw posixError() }

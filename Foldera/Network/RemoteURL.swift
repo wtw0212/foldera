@@ -9,7 +9,8 @@ nonisolated struct RemoteEndpoint: Hashable, Sendable, Codable {
     var username: String
 
     init(host: String, port: Int = RemoteEndpoint.defaultPort, username: String) {
-        self.host = host.lowercased()
+        // IPv6 addresses have brackets only in URLs.
+        self.host = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
         self.port = port
         self.username = username
     }
@@ -26,10 +27,12 @@ nonisolated struct RemoteEndpoint: Hashable, Sendable, Codable {
         var components = URLComponents()
         components.scheme = "sftp"
         components.user = username
-        components.host = host
+        components.host = bracketedHost
         if port != Self.defaultPort { components.port = port }
         components.path = RemotePath.normalize(path)
-        // Every component is set from validated parts, so this can't fail.
+        if let url = components.url { return url }
+        // A saved site can hold a host no URL allows, such as "my nas". Connecting reports it; percent-encoded it's always valid.
+        components.encodedHost = host.addingPercentEncoding(withAllowedCharacters: .alphanumerics)
         return components.url!
     }
 
@@ -37,8 +40,11 @@ nonisolated struct RemoteEndpoint: Hashable, Sendable, Codable {
 
     /// "user@host", plus the port when it isn't 22.
     var displayName: String {
-        port == Self.defaultPort ? "\(username)@\(host)" : "\(username)@\(host):\(port)"
+        port == Self.defaultPort ? "\(username)@\(bracketedHost)" : "\(username)@\(bracketedHost):\(port)"
     }
+
+    /// IPv6 addresses need brackets before a port or a path.
+    private var bracketedHost: String { host.contains(":") ? "[\(host)]" : host }
 
     /// The host:port key used to remember a server's host key.
     var hostKeyID: String { "\(host):\(port)" }
