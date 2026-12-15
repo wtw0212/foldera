@@ -28,6 +28,13 @@ struct RemoteURLTests {
         #expect(RemoteEndpoint(host: "[\(host)]", port: 2222, username: "me") == endpoint)
     }
 
+    @Test(arguments: ["::1", "2001:db8::1", "nas.local"], [22, 2222])
+    func shownAddressesCanBeTypedBack(host: String, port: Int) {
+        let endpoint = RemoteEndpoint(host: host, port: port, username: "me")
+        #expect(URL(string: BrowserTab.editableAddress(of: endpoint.url(path: "/srv")))?.remoteEndpoint == endpoint)
+        #expect(RemoteEndpoint(host: "::1", port: 2222, username: "me").displayName == "me@[::1]:2222")
+    }
+
     @Test func remotePathsNeverEscapeTheRoot() {
         #expect(RemotePath.normalize("") == "/")
         #expect(RemotePath.normalize("a//b/../c/.") == "/a/c")

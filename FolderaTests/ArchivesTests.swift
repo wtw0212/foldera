@@ -492,8 +492,9 @@ struct ArchivesTests {
         #expect(throws: CocoaError.self) { try catalog.children(of: ArchiveLocation(archive: archive, path: "nope")) }
         let out = root.appendingPathComponent("out")
         try FileManager.default.createDirectory(at: out, withIntermediateDirectories: false)
-        try ArchiveDirectory.extract([ArchiveLocation(archive: archive, path: "docs/sub")], from: archive, into: out, catalog: catalog)
-        #expect(try String(contentsOf: out.appendingPathComponent("docs/sub/a.txt"), encoding: .utf8) == "a")
+        let landed = try ArchiveDirectory.extract([ArchiveLocation(archive: archive, path: "docs/sub")], from: archive, into: out, catalog: catalog)
+        #expect(landed.count == 1 && landed[0].path.hasSuffix("/docs/sub"))
+        #expect(try String(contentsOf: landed[0].appendingPathComponent("a.txt"), encoding: .utf8) == "a")
         #expect(Archives.isBrowsable(archive) && !Archives.isBrowsable(root.appendingPathComponent("x.tar.gz")))
     }
 
@@ -506,27 +507,78 @@ struct ArchivesTests {
         var held = catalog.listing(of: archive)
         try await Task.sleep(for: .milliseconds(500))
         #expect(held != nil && catalog.entry("a.txt", in: archive) != nil, "kept while a tab holds it")
+        catalog.keep(try #require(held))
         held = nil
-        #expect(catalog.entry("a.txt", in: archive) == nil)
+        #expect(catalog.entry("a.txt", in: archive) != nil, "and for a moment after the tab leaves")
+        try await eventually { catalog.entry("a.txt", in: archive) == nil }
         #expect(try Set(catalog.children(of: ArchiveLocation(archive: archive)).map(\.name)) == names, "and read again when needed")
         try await eventually { catalog.listing(of: archive) == nil }
     }
 
-    /// The disk usually ignores case; an archive made on Linux can hold both names.
-    @Test func namesDifferingOnlyInCaseAreBothExtracted() throws {
+    private func tar(_ arguments: [String], in directory: URL) throws {
+        let tar = Process()
+        tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+        tar.arguments = arguments
+        tar.currentDirectoryURL = directory
+        try tar.run()
+        tar.waitUntilExit()
+        try #require(tar.terminationStatus == 0)
+    }
+
+    private func contents(of folder: URL) throws -> [String] {
+        try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).map { try String(contentsOf: $0, encoding: .utf8) }.sorted()
+    }
+
+    /// The disk usually ignores case; an archive made on Linux can hold all of these names.
+    @Test(arguments: ["zip", "tar", "tar.gz"])
+    func namesDifferingOnlyInCaseAreAllExtracted(format: String) throws {
         let directory = try TestDirectory()
-        try directory.file("a.txt", contents: "lower"); try directory.file("b.txt", contents: "upper")
-        let archive = directory.path("both.zip")
-        try Archives.compress([directory.path("a.txt"), directory.path("b.txt")], to: archive)
-        let rename = Process()
-        rename.executableURL = try #require(Archives.sevenZip)
-        rename.arguments = ["rn", "-bso0", "-bsp0", archive.path, "b.txt", "A.txt"]
-        try rename.run()
-        rename.waitUntilExit()
-        #expect(Set(try Archives.list(archive).map(\.path)) == ["a.txt", "A.txt"])
-        let folder = try Archives.extractToFolder(archive)
-        let contents = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).map { try String(contentsOf: $0, encoding: .utf8) }
-        #expect(Set(contents) == ["lower", "upper"])
+        let names = ["ж.txt", "Ж.txt", "AB.txt", "Ab.txt", "ab.txt", "other.txt"], source = try directory.folder("source/dir")
+        for index in names.indices { try directory.file("source/dir/\(index)", contents: "\(index)") }
+        let archive = directory.path("names.\(format)")
+        try tar(["-c", "-a", "--no-mac-metadata", "--no-xattrs", "-f", archive.path] + names.indices.flatMap { ["-s", "|/\($0)$|/\(names[$0])|"] } + ["dir"], in: source.deletingLastPathComponent())
+        let all = names.indices.map(String.init)
+        #expect(try contents(of: Archives.extractToFolder(archive).appendingPathComponent("dir")) == all)
+
+        guard Archives.isBrowsable(archive) else { return }
+        let catalog = ArchiveCatalog()
+        let entries = try catalog.children(of: ArchiveLocation(archive: archive, path: "dir")), locations = entries.map { ArchiveLocation(archive: archive, path: $0.path) }
+        #expect(entries.count == all.count)
+        let folder = try ArchiveDirectory.extractKeepingBoth([ArchiveLocation(archive: archive, path: "dir")], from: archive, into: directory.folder("folder"), catalog: catalog)
+        #expect(try contents(of: #require(folder.first)) == all)
+        let chosen = try directory.folder("chosen")
+        #expect(try ArchiveDirectory.extractKeepingBoth(locations, from: archive, into: chosen, catalog: catalog).count == all.count)
+        #expect(try contents(of: chosen) == all)
+        // Each copy is the item it was asked for.
+        let copies = try ArchiveDirectory.extractToTemporaryFolder(locations.map(\.url), catalog: catalog)
+        defer { copies.forEach { try? FileManager.default.removeItem(at: $0) } }
+        for (copy, location) in zip(copies, locations) {
+            let index = names.firstIndex(of: location.name)
+            #expect(try String(contentsOf: copy, encoding: .utf8) == index.map(String.init), "\(location.name)")
+        }
+    }
+
+    /// `tar -r` adds a newer copy of a file after the old one.
+    @Test func theLastOfAFilesCopiesInATarIsExtracted() throws {
+        let directory = try TestDirectory()
+        let file = try directory.file("a.txt", contents: "old"), archive = directory.path("a.tar")
+        try tar(["-c", "-f", archive.path, "a.txt"], in: directory.url)
+        try "new".write(to: file, atomically: true, encoding: .utf8)
+        try tar(["-r", "-f", archive.path, "a.txt"], in: directory.url)
+        #expect(try contents(of: Archives.extractToFolder(archive)) == ["new"])
+        let items = try ArchiveDirectory.extractKeepingBoth([ArchiveLocation(archive: archive, path: "a.txt")], from: archive, into: directory.folder("out"), catalog: ArchiveCatalog())
+        #expect(try items.map { try String(contentsOf: $0, encoding: .utf8) } == ["new"])
+    }
+
+    @Test func tarFailuresNameTheItem() throws {
+        let directory = try TestDirectory()
+        try directory.file("dir/a.txt")
+        let archive = directory.path("a.tar"), out = try directory.folder("out/dir")
+        try tar(["-c", "-f", archive.path, "dir/a.txt"], in: directory.url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: out.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: out.path) }
+        let failure = #expect(throws: Archives.Failure.self) { try Archives.extract(archive, into: out.deletingLastPathComponent()) }
+        #expect(failure?.message.hasPrefix("dir/a.txt: ") == true, "\(failure?.message ?? "")")
     }
 
     @Test func brokenArchiveReportsErrorAndLeavesNoFolder() throws {

@@ -144,8 +144,7 @@ nonisolated enum Archives {
         // Progress is reported as a share of what 7-Zip unpacks, so the archive's growth isn't measured.
         let meter = progress.map { CompressionMeter(progress: $0, archive: directory, total: totalBytes, name: archive.lastPathComponent) }
         guard !useTar || !entries.isEmpty, let sevenZip else {
-            // __MACOSX holds Finder metadata copies that only clutter the result.
-            try run(URL(fileURLWithPath: "/usr/bin/tar"), ["-x", "-f", archive.path, "-C", directory.path, "--exclude", "__MACOSX"], meter: meter)
+            try extractTar(archive, into: directory, meter: meter)
             meter?.complete()
             return
         }
@@ -153,14 +152,52 @@ nonisolated enum Archives {
             // The password goes in on stdin, so it never shows up in the process list. Without one,
             // 7-Zip reads an empty line and reports a wrong password for encrypted archives.
             // -spd: entry names are matched literally, so "*" or "?" in a name isn't a wildcard.
-            // -aou: keep both of two names this disk can't tell apart ("a.txt" and "A.txt"), or the last would replace the first.
-            let selection = entries.isEmpty ? ["-xr!__MACOSX", "-aou"] : ["-spd"]
-            try run(sevenZip, ["x", "-y", "-spod", "-bso0", meter == nil ? "-bsp0" : "-bsp1"] + selection + ["-o" + directory.path, "--", archive.path] + entries,
+            // -aot: keep both of two names this disk can't tell apart ("a.txt" and "A.txt"), or the last would replace the first.
+            let selection = entries.isEmpty ? ["-xr!__MACOSX"] : ["-spd"]
+            try run(sevenZip, ["x", "-y", "-aot", "-spod", "-bso0", meter == nil ? "-bsp0" : "-bsp1"] + selection + ["-o" + directory.path, "--", archive.path] + entries,
                     input: (password ?? "") + "\n", meter: meter, handleLine: percentLine(meter))
         } catch let failure as Failure where isPasswordFailure(failure) {
             throw PasswordRequired(archive: archive, wasWrong: password != nil)
         }
         meter?.complete()
+    }
+
+    /// On a disk that ignores case, tar lets "A.txt" replace "a.txt": the replaced ones are then taken out with 7-Zip and kept
+    /// under another name. tar does the rest because it keeps Mac metadata and reads a .tar.gz in one step.
+    private static func extractTar(_ archive: URL, into directory: URL, meter: CompressionMeter?) throws {
+        var names: [String: String] = [:], clash = false
+        // __MACOSX holds Finder metadata copies that only clutter the result.
+        // Without a UTF-8 locale, tar prints letters other than A-Z as octal codes.
+        try run(URL(fileURLWithPath: "/usr/bin/tar"), ["-x", "-v", "-f", archive.path, "-C", directory.path, "--exclude", "__MACOSX"],
+                environment: ["LC_ALL": "en_US.UTF-8"], meter: meter) { line in
+            guard line.hasPrefix("x ") else { return false }
+            if !line.hasSuffix("/"), let other = names.updateValue(line, forKey: line.lowercased()), other != line { clash = true }
+            return !line.contains(": ") // "x name: why it failed"
+        }
+        guard clash, let sevenZip, try directory.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames != true else { return }
+        let fm = FileManager.default
+        let staging = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: directory, create: true)
+        defer { try? fm.removeItem(at: staging) }
+        var tar = archive
+        if suffix(of: archive) != "tar" {
+            try run(sevenZip, ["x", "-y", "-bso0", "-bsp0", "-o" + staging.path, "--", archive.path], meter: meter)
+            tar = try fm.contentsOfDirectory(at: staging, includingPropertiesForKeys: nil).first ?? archive
+        }
+        let files = try list(tar).filter { !$0.isDirectory && !$0.path.split(separator: "/").contains("__MACOSX") }
+        var replaced: [[ArchiveEntry]] = Dictionary(grouping: files) { $0.path.lowercased() }.values.filter { $0.count > 1 }
+            .map { same in
+                // Of one name listed twice only the last counts, as in any tar; the last of all is the one on the disk.
+                Array(same.indices.filter { index in !same[(index + 1)...].contains { $0.path == same[index].path } }.map { same[$0] }.dropLast())
+            }
+        while case let round = replaced.compactMap(\.first), !round.isEmpty {
+            let folder = staging.appendingPathComponent(UUID().uuidString)
+            try extract(tar, into: folder, entries: round.map(\.rawPath))
+            for entry in round {
+                let parent = directory.appendingPathComponent(entry.parent)
+                try fm.moveItem(at: folder.appendingPathComponent(entry.path), to: FileOperations.uniqueURL(named: entry.name, in: parent))
+            }
+            replaced = replaced.map { Array($0.dropFirst()) }
+        }
     }
 
     /// "-bsp1" redraws "  42% 12 - name" in place.
@@ -459,12 +496,13 @@ nonisolated enum Archives {
 
     /// Runs a tool and waits. `handleLine` sees each output line (with a `meter` also split at "\r" and backspaces, which
     /// redraw progress) and returns true for lines that don't belong in error messages. Cancelling the `meter` stops the tool.
-    private static func run(_ tool: URL, _ arguments: [String], in directory: URL? = nil, input: String? = nil,
+    private static func run(_ tool: URL, _ arguments: [String], in directory: URL? = nil, environment: [String: String]? = nil, input: String? = nil,
                             meter: CompressionMeter? = nil, handleLine: ((String) -> Bool)? = nil) throws {
         if meter?.isCancelled == true { throw CopyEngine.Cancelled() }
         let process = Process()
         process.executableURL = tool
         process.arguments = arguments
+        if let environment { process.environment = ProcessInfo.processInfo.environment.merging(environment) { $1 } }
         if let directory { process.currentDirectoryURL = directory }
         let output = Pipe()
         process.standardError = output
@@ -506,6 +544,7 @@ nonisolated enum Archives {
             let message = String(data: kept, encoding: .utf8)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .replacingOccurrences(of: "tar: ", with: "")
+                .replacingOccurrences(of: "(?m)^x ", with: "", options: .regularExpression)
             throw Failure(message: message?.isEmpty == false ? message! : "\(tool.lastPathComponent) failed (\(process.terminationStatus)).")
         }
     }

@@ -25,6 +25,11 @@ struct BulkRenameTests {
         #expect(BulkRename.newNames(for: items(["IMG_01.png"]), rule: rule) == ["IMG_01.png"])
     }
 
+    @Test func itemsInARenamedFolderAreFoundWhateverTheCaseOfTheirPath() {
+        let problems = BulkRename.problems(for: items(["Photos", "photos/a.txt", "Other/b.txt"]), newNames: ["Pictures", "c.txt", "d.txt"])
+        #expect(problems.keys.sorted() == [1])
+    }
+
     @Test func addTextBeforeAndAfter() {
         var rule = BulkRenameRule()
         rule.mode = .add

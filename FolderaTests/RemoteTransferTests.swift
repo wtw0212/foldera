@@ -147,6 +147,40 @@ struct RemoteTransferTests {
         #expect(started.total < 50)
     }
 
+    /// Files picked on their own take turns like those of a folder, and one failing leaves the others whole or untouched.
+    @Test func filesPickedOnTheirOwnAreCopiedTogether() async throws {
+        let endpoint = uniqueEndpoint(), local = try TestDirectory(), remote = try TestDirectory(), errors = ErrorCollector()
+        let running = Counter()
+        let server = FakeRemoteFileSystem(beforeUpload: {
+            running.enter()
+            try? await Task.sleep(for: .milliseconds(10))
+            running.leave()
+        })
+        RemoteConnections.shared.install(server, for: endpoint)
+        var sources = try (0..<30).map { try local.file("file-\($0).txt", contents: "data-\($0)") }
+        try local.file("folder/inside.txt", contents: "inside")
+        sources.insert(local.path("folder"), at: 15)
+        let folder = endpoint.url(path: remote.url.path)
+        let copied = await transfers().run(.copy, sources, into: folder)
+        #expect(copied.error == nil && errors.errors.isEmpty && (2...8).contains(running.most))
+        #expect(copied.results == sources.map { endpoint.url(path: remote.path($0.lastPathComponent).path) }, "in the order they were picked")
+        for index in 0..<30 { #expect(try String(contentsOf: remote.path("file-\(index).txt"), encoding: .utf8) == "data-\(index)") }
+        #expect(try String(contentsOf: remote.path("folder/inside.txt"), encoding: .utf8) == "inside")
+
+        // The 12th file of a move can't be read.
+        let target = try TestDirectory(), files = try (0..<30).map { try remote.file("move/\($0).txt", contents: "\($0)") }
+        server.fail("download", with: RemoteError.failed("damaged"), afterCalls: 11)
+        let moved = await transfers().run(.move, files.map { endpoint.url(path: $0.path) }, into: target.url)
+        #expect(moved.error as? RemoteError == .failed("damaged") && errors.errors.count == 1, "one alert, about the failure")
+        #expect(moved.completedSources.count == moved.results.count && moved.results.count < 30)
+        #expect(Set(try FileManager.default.contentsOfDirectory(atPath: target.url.path)) == Set(moved.results.map { RemoteTransfers.name(of: $0) }), "no staging is left")
+        for (index, file) in files.enumerated() {
+            let isMoved = moved.completedSources.contains(endpoint.url(path: file.path))
+            #expect(FileOperations.exists(file) != isMoved)
+            if isMoved { #expect(try String(contentsOf: target.path("\(index).txt"), encoding: .utf8) == "\(index)") }
+        }
+    }
+
     private nonisolated final class Counter: @unchecked Sendable {
         private let lock = NSLock()
         private var now = 0

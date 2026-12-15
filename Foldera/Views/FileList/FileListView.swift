@@ -90,6 +90,9 @@ struct FileListView: NSViewRepresentable {
 
         let tabChanged = coordinator.tabID != tab.id
         coordinator.tabID = tab.id
+        // Going to another folder ends a rename, as a click elsewhere does: until then the old folder's items stay.
+        let endsRename = coordinator.folder != tab.url && coordinator.isRenaming
+        coordinator.folder = tab.url
         if table.rowHeight != rowHeight { table.rowHeight = rowHeight }
         coordinator.syncing {
             let locationID = NSUserInterfaceItemIdentifier(Column.location.rawValue)
@@ -121,7 +124,7 @@ struct FileListView: NSViewRepresentable {
         if tabChanged { table.scroll(.zero) }
         coordinator.refresh(reload: tabChanged)
 
-        if tabChanged ? takesFocus : coordinator.focusToken != focusToken {
+        if tabChanged ? takesFocus : endsRename || coordinator.focusToken != focusToken {
             DispatchQueue.main.async { table.window?.makeFirstResponder(table) }
         }
         coordinator.focusToken = focusToken
@@ -152,11 +155,13 @@ struct FileListView: NSViewRepresentable {
         var presentation = Presentation()
         var nextPresentation = Presentation()
         var tabID: UUID?
+        var folder: URL?
         var focusToken = -1
         var handledRename: UUID?
 
         private var isSyncing = false
         private let renamer = InlineRenamer()
+        var isRenaming: Bool { renamer.isEditing }
 
         override init() {
             super.init()

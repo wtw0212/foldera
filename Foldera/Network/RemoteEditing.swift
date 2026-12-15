@@ -129,7 +129,7 @@ final class RemoteEditing {
         guard let endpoint = remote.remoteEndpoint else { throw RemoteError.failed(L10n.text("This address is missing a user name.")) }
         let remote = endpoint.url(path: remote.remotePath)
         if let session = sessions.first(where: { $0.remote == remote && FileOperations.exists($0.local) }) {
-            try? await refresh(session, endpoint: endpoint) // without a connection, the copy at hand still opens
+            try await refresh(session, endpoint: endpoint)
             // Explicitly reopening this file resumes its recovered edits, leaving other recoveries paused.
             if let index = sessions.firstIndex(where: { $0.local == session.local }) { sessions[index].isRecovered = false }
             openFile(session.local)
@@ -151,21 +151,23 @@ final class RemoteEditing {
     }
 
     /// Brings an open copy up to date when the file has changed on the server: the next save would undo that change unseen.
-    /// Copies with unsent edits are left alone.
+    /// Copies with unsent edits are left alone, and without a connection the copy at hand still opens.
+    /// Throws only when a link has taken the file's place, which `download` refuses too.
     private func refresh(_ session: Session, endpoint: RemoteEndpoint) async throws {
         guard let version = Version(of: session.local), version == session.uploadedVersion else { return }
         let path = session.remote.remotePath
         // Downloads and uploads both keep the modification date, in whole seconds.
-        guard let entry = try await connections.read(endpoint, { try await $0.entry(at: path) }),
-              entry.size != version.size || entry.modified.map({ Int64($0.timeIntervalSince1970) }) != version.modified / 1_000_000_000 else { return }
+        guard let entry = try? await connections.read(endpoint, { try await $0.unfollowedEntry(at: path) }) else { return }
+        if entry.isSymlink { throw RemoteError.failed(L10n.text("Editing symbolic links on a server isn’t supported.")) }
+        guard entry.size != version.size || entry.modified.map({ Int64($0.timeIntervalSince1970) }) != version.modified / 1_000_000_000 else { return }
         let fresh = session.directory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: fresh) }
-        try await connections.read(endpoint) { try await $0.download(path, to: fresh) { _ in } }
+        guard (try? await connections.read(endpoint, { try await $0.download(path, to: fresh) { _ in } })) != nil else { return }
         // Nothing may have been saved meanwhile.
         guard Version(of: session.local) == version, let index = sessions.firstIndex(where: { $0.local == session.local }),
               rename(fresh.path, session.local.path) == 0 else { return }
         sessions[index].uploadedVersion = Version(of: session.local)
-        try persist(sessions[index])
+        try? persist(sessions[index])
     }
 
     private func download(_ remote: URL, endpoint: RemoteEndpoint) async throws -> URL {

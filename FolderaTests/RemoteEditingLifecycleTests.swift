@@ -50,6 +50,22 @@ struct RemoteEditingLifecycleTests {
         #expect(try String(contentsOf: local, encoding: .utf8) == "mine, unsent")
     }
 
+    @Test func reopeningRefusesALinkThatReplacedTheFileButWorksOffline() async throws {
+        let cache = try TestDirectory(), remote = try TestDirectory(), endpoint = uniqueEndpoint()
+        let server = installFakeServer(endpoint)
+        let file = try remote.file("page.html", contents: "old"), other = try remote.file("secret.txt", contents: "somewhere else")
+        var opened = 0
+        let editing = RemoteEditing(folder: cache.url, openFile: { _ in opened += 1 }, retryDelay: 60)
+        let local = try await editing.open(endpoint.url(path: file.path))
+        server.fail("list", with: RemoteError.failed("connection lost"))
+        #expect(try await editing.open(endpoint.url(path: file.path)) == local && opened == 2)
+
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.createSymbolicLink(at: file, withDestinationURL: other)
+        await #expect(throws: RemoteError.self) { try await editing.open(endpoint.url(path: file.path)) }
+        #expect(try String(contentsOf: local, encoding: .utf8) == "old" && opened == 2)
+    }
+
     @Test func symbolicLinksAreNotOpenedForEditing() async throws {
         let cache = try TestDirectory(), remote = try TestDirectory()
         let original = try remote.file("target.txt", contents: "KEEP")

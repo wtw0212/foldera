@@ -263,7 +263,17 @@ struct BrowserArchiveTests {
         ArchiveCatalog.shared.release(archive)
         #expect(ArchiveCatalog.shared.listing(of: archive) != nil)
         tab.navigate(to: BrowserTab.thisMacURL)
+        #expect(ArchiveCatalog.shared.listing(of: archive) != nil, "going straight back doesn't read the archive again")
+        ArchiveCatalog.shared.release(archive)
         #expect(ArchiveCatalog.shared.listing(of: archive) == nil)
+
+        var closing: BrowserTab? = BrowserTab(url: ArchiveLocation(archive: archive).url, settings: AppSettings(defaults: preferences.defaults))
+        try await eventually { closing?.items.isEmpty == false }
+        ArchiveCatalog.shared.release(archive)
+        closing = nil
+        #expect(ArchiveCatalog.shared.listing(of: archive) != nil, "nor does opening a closed tab again")
+        ArchiveCatalog.shared.release(archive)
+        try await eventually { ArchiveCatalog.shared.listing(of: archive) == nil }
     }
 
     /// `tar -cf x.tar ./folder/file` lists only "./folder/file"; 7-Zip knows the folder only as "./folder".

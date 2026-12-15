@@ -59,10 +59,13 @@ struct FileGridView: NSViewRepresentable {
 
         let tabChanged = coordinator.tabID != tab.id
         coordinator.tabID = tab.id
+        // Going to another folder ends a rename, as a click elsewhere does: until then the old folder's items stay.
+        let endsRename = coordinator.folder != tab.url && coordinator.isRenaming
+        coordinator.folder = tab.url
         coordinator.nextPresentation = Coordinator.Presentation(mode: mode, showExtensions: showExtensions, cutURLs: cutURLs, localeIdentifier: locale.identifier)
         coordinator.refresh(reload: tabChanged, scrollToTop: tabChanged)
 
-        if tabChanged ? takesFocus : coordinator.focusToken != focusToken {
+        if tabChanged ? takesFocus : endsRename || coordinator.focusToken != focusToken {
             DispatchQueue.main.async { grid.window?.makeFirstResponder(grid) }
         }
         coordinator.focusToken = focusToken
@@ -93,11 +96,13 @@ struct FileGridView: NSViewRepresentable {
         var presentation = Presentation()
         var nextPresentation = Presentation()
         var tabID: UUID?
+        var folder: URL?
         var focusToken = -1
         var handledRename: UUID?
 
         private var isSyncing = false
         private let renamer = InlineRenamer()
+        var isRenaming: Bool { renamer.isEditing }
 
         private var tab: BrowserTab? { parent?.tab }
 

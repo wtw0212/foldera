@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import NIOSSH
 import Testing
 @testable import Foldera
@@ -219,6 +220,29 @@ struct SFTPFileSystemTests {
         try await sftp.upload(source, to: remote) { _ in }
         try await sftp.download(remote, to: back) { _ in }
         #expect(try Data(contentsOf: back) == Data(contentsOf: source))
+        await sftp.close()
+    }
+
+    /// A log being written: the copy may end early, but nothing before its end may be missing.
+    @Test func downloadingAFileThatIsStillGrowingLeavesNoGap() async throws {
+        let server = try LocalSSHServer(), directory = try TestDirectory()
+        let sftp = try await server.connect()
+        let bytes = { @Sendable (range: Range<Int>) in Data(range.map { UInt8(truncatingIfNeeded: $0 &* 2_654_435_761 >> 13) }) }
+        let size = 3 * SFTPFileSystem.chunkSize + 1_000, step = 2 * SFTPFileSystem.chunkSize + 77
+        let source = directory.path("app.log"), copy = directory.path("copy.log")
+        try bytes(0..<size).write(to: source)
+        let log = try FileHandle(forWritingTo: source), grown = Mutex(size)
+        defer { try? log.close() }
+        try log.seekToEnd()
+        try await sftp.download(source.path, to: copy) { _ in
+            try grown.withLock { end in
+                guard end < size + 10 * step else { return }
+                try log.write(contentsOf: bytes(end..<end + step))
+                end += step
+            }
+        }
+        let copied = try Data(contentsOf: copy)
+        #expect(copied.count >= size && copied == bytes(0..<copied.count))
         await sftp.close()
     }
 

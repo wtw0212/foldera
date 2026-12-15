@@ -84,7 +84,9 @@ final class BrowserTab: Identifiable {
     @ObservationIgnored private var watcher: DirectoryWatcher?
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     /// Keeps the listing of the archive shown here in memory.
-    @ObservationIgnored private var archiveListing: ArchiveCatalog.Listing?
+    @ObservationIgnored private var archiveListing: ArchiveCatalog.Listing? {
+        didSet { if let oldValue, oldValue !== archiveListing { ArchiveCatalog.shared.keep(oldValue) } }
+    }
     @ObservationIgnored private var visibleCache: (key: VisibleKey, items: [FileItem])?
     /// Each item's row in `visibleCache`, built when first needed.
     @ObservationIgnored private var visibleRows: [URL: Int]?
@@ -103,6 +105,7 @@ final class BrowserTab: Identifiable {
         // A search would otherwise walk the rest of its tree for a tab that's gone.
         searchTask?.cancel()
         loadTask?.cancel()
+        if let archiveListing { ArchiveCatalog.shared.keep(archiveListing) }
         if let remoteChangeObserver { NotificationCenter.default.removeObserver(remoteChangeObserver) }
         if let disconnectObserver { NotificationCenter.default.removeObserver(disconnectObserver) }
         if let hiddenFilesObserver { NotificationCenter.default.removeObserver(hiddenFilesObserver) }
@@ -552,8 +555,7 @@ final class BrowserTab: Identifiable {
         if url == networkURL { return "Network" }
         if url == recentURL { return "Recent" }
         if let endpoint = url.remoteEndpoint {
-            let port = endpoint.port == RemoteEndpoint.defaultPort ? "" : ":\(endpoint.port)"
-            return "sftp://\(endpoint.username)@\(endpoint.host)\(port)\(url.remotePath)"
+            return "sftp://\(endpoint.displayName)\(url.remotePath)"
         }
         if let location = url.archiveLocation { return location.displayPath }
         return url.path

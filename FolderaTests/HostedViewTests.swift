@@ -164,6 +164,35 @@ struct HostedViewTests {
         #expect(selected == [0] && tab.selection == [c])
     }
 
+    /// ⌘↑ and Back work while a name is edited.
+    @Test(arguments: [false, true])
+    func goingToAnotherFolderDuringARenameFinishesItAndShowsThatFolder(icons: Bool) async throws {
+        let directory = try TestDirectory()
+        let folder = try directory.folder("folder"), file = try directory.file("folder/a.txt")
+        for name in ["x.txt", "y.txt"] { try directory.file(name) }
+        let tab = BrowserTab(url: folder)
+        try await eventually { !tab.isLoading }
+        let content = { icons ? AnyView(self.grid(tab, mode: .largeIcons)) : AnyView(self.list(tab)) }
+        let host = TestHost(content())
+        let shown = {
+            icons ? (host.descendants(FileCollectionView.self).first?.delegate as? FileGridView.Coordinator)?.items.count
+                : (host.descendants(FileTableView.self).first?.delegate as? FileListView.Coordinator)?.items.count
+        }
+        try await eventually { shown() == 1 && (host.window.firstResponder is FileTableView || host.window.firstResponder is FileCollectionView) }
+        if icons { (host.descendants(FileCollectionView.self).first?.delegate as? FileGridView.Coordinator)?.beginEditing(at: 0) }
+        else { (host.descendants(FileTableView.self).first?.delegate as? FileListView.Coordinator)?.beginEditing(row: 0) }
+        let editor = try #require(host.window.firstResponder as? NSText)
+        editor.string = "renamed.txt"
+        tab.goUp()
+        host.view.rootView = content()
+        host.view.layoutSubtreeIfNeeded()
+        try await eventually { !tab.isLoading && tab.items.count == 3 && !(host.window.firstResponder is NSText) }
+        host.view.rootView = content()
+        try await eventually { shown() == 3 }
+        #expect(!FileOperations.exists(file) && FileOperations.exists(directory.path("folder/renamed.txt")))
+        #expect(tab.selection.map(\.lastPathComponent) == ["folder"], "the folder it came from")
+    }
+
     @Test func reorderedColumnsKeepInlineRenameAndPersistTheirWidths() async throws {
         let directory = try TestDirectory(), preferences = try TestPreferences()
         let file = try directory.file("note.txt")

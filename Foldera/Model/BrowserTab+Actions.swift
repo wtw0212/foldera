@@ -100,7 +100,8 @@ extension BrowserTab {
         perform { _ in
             let renamed = try FileOperations.rename(url, to: newName)
             FileUndo.shared.record(.renamed(from: url, to: renamed), name: "Rename")
-            self.selection = [renamed.normalizedFileURL]
+            // Going to another folder ends a rename too; what's selected there stays.
+            if self.visibleItems.contains(where: { $0.url == url }) { self.selection = [renamed.normalizedFileURL] }
         }
     }
 

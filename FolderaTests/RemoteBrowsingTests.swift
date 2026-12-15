@@ -70,6 +70,19 @@ struct RemoteBrowsingTests {
         #expect(tab.visibleItems.isEmpty && tab.selection.isEmpty)
     }
 
+    /// Going elsewhere ends a rename, which then belongs to the server the tab has left.
+    @Test func aRenameFinishedAfterLeavingGoesToItsOwnServer() async throws {
+        let endpoint = uniqueEndpoint(), other = uniqueEndpoint(), directory = try TestDirectory(), preferences = try TestPreferences()
+        let server = installFakeServer(endpoint), otherServer = installFakeServer(other)
+        let file = try directory.file("a.txt"), kept = try directory.file("folder/kept.txt")
+        let tab = try await remoteTab(endpoint, directory, preferences: preferences)
+        tab.navigate(to: other.url(path: directory.path("folder").path), selecting: [other.url(path: kept.path)])
+        tab.commitRename(of: endpoint.url(path: file.path), to: "b.txt")
+        try await eventually { FileOperations.exists(directory.path("b.txt")) && !tab.isLoading }
+        #expect(server.operations.contains("rename") && !otherServer.operations.contains("rename"))
+        #expect(tab.selection == [other.url(path: kept.path)])
+    }
+
     @Test func remoteSearchFiltersAndHiddenSelectionsUseTheCurrentListing() async throws {
         let endpoint = uniqueEndpoint(), directory = try TestDirectory(), preferences = try TestPreferences()
         installFakeServer(endpoint)

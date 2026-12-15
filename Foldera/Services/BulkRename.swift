@@ -101,7 +101,7 @@ nonisolated enum BulkRename {
     static func problems(for items: [Item], newNames: [String]) -> [Int: String] {
         var problems: [Int: String] = [:]
         let renamedPaths = Set(items.map { $0.url.path.lowercased() })
-        let renamedFolders = Set(zip(items, newNames).filter { $0.url.lastPathComponent != $1 }.map(\.0.url.path))
+        let renamedFolders = Set(zip(items, newNames).filter { $0.url.lastPathComponent != $1 }.map { $0.0.url.path.lowercased() })
         var seen: [String: Int] = [:]
         for (index, name) in newNames.enumerated() {
             let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -131,7 +131,7 @@ nonisolated enum BulkRename {
             }
             if name != items[index].url.lastPathComponent {
                 var folder = items[index].url.deletingLastPathComponent()
-                while folder.path != "/", !renamedFolders.contains(folder.path) { folder.deleteLastPathComponent() }
+                while folder.path != "/", !renamedFolders.contains(folder.path.lowercased()) { folder.deleteLastPathComponent() }
                 if folder.path != "/" { problems[index] = "Its folder is being renamed too" }
             }
         }
