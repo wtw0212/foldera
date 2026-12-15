@@ -124,8 +124,8 @@ jobs:
           '
           unzip -t dist/Foldera-*.dSYM.zip
           test -f "$app/Contents/Resources/7-Zip-License.txt"
-          for language in en zh-Hant; do
-            test -f "$app/Contents/Resources/$language.lproj/Localizable.strings"
+          for folder in Foldera/Resources/*.lproj; do
+            test -f "$app/Contents/Resources/$(basename "$folder")/Localizable.strings"
           done
           hdiutil verify dist/Foldera-*.dmg
           # dyld stops the app at launch if the embedded Sparkle.framework fails library validation.
@@ -238,4 +238,4 @@ jobs:
           gh release create "$GITHUB_REF_NAME" dist/Foldera-*.dmg dist/SHA256SUMS.txt dist/Foldera-*.dSYM.zip dist/appcast.xml \
             --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
             --title "Foldera $GITHUB_REF_NAME" \
-            --notes "DMG for Apple Silicon Macs running macOS 26 or later. This build is ad-hoc signed and is not notarized by Apple."
+            --notes "DMG for Apple Silicon Macs running macOS 26 or later. This build is not notarized by Apple."

@@ -41,6 +41,9 @@ jobs:
           shellcheck scripts/*.sh
           for script in scripts/*.sh; do bash -n "$script"; done
 
+      - name: Check source rules the compiler can't
+        run: python3 scripts/check-source.py
+
       - name: Test CI tooling and packaging input validation
         run: python3 -m unittest discover -s scripts/tests -v
 

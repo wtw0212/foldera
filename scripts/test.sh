@@ -12,6 +12,7 @@ case "$SUITE" in
     *) echo "Usage: bash scripts/test.sh [unit|ui] [xcodebuild test options]" >&2; exit 2 ;;
 esac
 
+python3 scripts/check-source.py
 xcodegen generate --quiet
 # XcodeGen can't set this on the test action. The checker's priority-inversion warnings count as issues, so xcodebuild
 # otherwise collects a 360 MB log archive even when every test passes.
@@ -97,7 +98,8 @@ if [[ "$STATUS" -ne 0 ]]; then tail -n 60 "$RUN/test.log"; fi
 REPORT_STATUS=0
 if xcrun xcresulttool get test-results summary --path "$RESULT" > "$RUN/summary.json"; then
     REPORT_ARGS=(--summary "$RUN/summary.json" --minimum-app-coverage "${MINIMUM_APP_COVERAGE:-80}")
-    if [[ "$COVERAGE" == YES ]]; then
+    # A filtered run covers only part of the app, so only a full run is held to the coverage gate.
+    if [[ "$COVERAGE" == YES && $# -eq 0 ]]; then
         if xcrun xccov view --report --json "$RESULT" > "$RUN/coverage.json"; then
             REPORT_ARGS+=(--coverage "$RUN/coverage.json")
         else

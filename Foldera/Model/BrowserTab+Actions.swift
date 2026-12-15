@@ -356,8 +356,7 @@ extension BrowserTab {
 
     func copyPathOfSelection() {
         let paths = (hasSelection ? selectedItems.map(\.url) : [url]).map { $0.archiveLocation?.displayPath ?? $0.path }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(paths.joined(separator: "\n"), forType: .string)
+        clipboard.copy(text: paths.joined(separator: "\n"))
     }
 
     func showInFinder() {

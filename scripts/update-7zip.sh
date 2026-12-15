@@ -15,4 +15,6 @@ tar -xf "$WORK/$NAME" -C "$WORK"
 install -m 755 "$WORK/7zz" ThirdParty/7-Zip/7zz
 install -m 644 "$WORK/License.txt" ThirdParty/7-Zip/7-Zip-License.txt
 xattr -c ThirdParty/7-Zip/7zz
-echo "Updated 7zz to $VERSION. Update the version and checksum in ThirdParty/7-Zip/README.md."
+sed -i '' -E -e "s|^- Version: .*|- Version: $VERSION|" -e "s|(releases/tag/)[0-9.]+|\\1$VERSION|" \
+    -e "s|^- Download: .*|- Download: \`$NAME\`, SHA-256 \`$SHA256\`|" ThirdParty/7-Zip/README.md
+echo "Updated 7zz to $VERSION."

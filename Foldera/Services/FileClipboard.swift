@@ -5,18 +5,25 @@ import Observation
 /// Copy is interoperable with Finder; "cut" is remembered locally and turns the next paste into a move.
 @Observable
 final class FileClipboard {
-    static let shared = FileClipboard()
+    /// Unit tests get a private pasteboard, so running them never replaces what the user copied.
+    static let shared = FileClipboard(
+        pasteboard: ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil ? .general : .withUniqueName())
 
     private(set) var cutURLs: Set<URL> = []
     @ObservationIgnored private var cutChangeCount: Int?
-    private let pasteboard: NSPasteboard
+    let pasteboard: NSPasteboard
 
-    init(pasteboard: NSPasteboard = .general) { self.pasteboard = pasteboard }
+    init(pasteboard: NSPasteboard) { self.pasteboard = pasteboard }
 
     func copy(_ urls: [URL]) {
         write(urls)
         cutURLs = []
         cutChangeCount = nil
+    }
+
+    func copy(text: String) {
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
     }
 
     func cut(_ urls: [URL]) {
