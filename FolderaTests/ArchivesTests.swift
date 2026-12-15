@@ -303,6 +303,45 @@ struct ArchivesTests {
         #expect(try String(contentsOf: out.appendingPathComponent("secret.txt"), encoding: .utf8) == "s3cret")
     }
 
+    /// 7-Zip's errors include the archive's path, which must not make a broken archive look encrypted.
+    @Test func brokenArchiveInEncryptedFolderReportsTheError() throws {
+        let root = try makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("Encrypted Backups")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let archive = folder.appendingPathComponent("broken.zip")
+        try Data(repeating: 0x42, count: 512).write(to: archive)
+        #expect(throws: Archives.Failure.self) { try Archives.list(archive) }
+        #expect(throws: Archives.Failure.self) { try Archives.extractToFolder(archive) }
+    }
+
+    @Test func brokenArchiveInWrongPasswordFolderReportsTheError() throws {
+        let root = try makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("wrong password")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let archive = folder.appendingPathComponent("broken.zip")
+        try Data(repeating: 0x42, count: 512).write(to: archive)
+        #expect(throws: Archives.Failure.self) { try Archives.list(archive) }
+        #expect(throws: Archives.Failure.self) { try Archives.extractToFolder(archive) }
+    }
+
+    /// 7-Zip's errors also name the damaged item: "ERROR: CRC Failed : Encrypted notes.txt".
+    @Test(arguments: ["Encrypted notes.txt", "wrong password.txt"])
+    func damagedItemNamedLikeAPasswordErrorReportsTheError(name: String) throws {
+        let root = try makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent(name)
+        try "some plain text".write(to: source, atomically: true, encoding: .utf8)
+        let archive = root.appendingPathComponent("damaged.zip")
+        try Archives.compress([source], options: Archives.Options(format: .zip, level: .store), to: archive)
+        var data = try Data(contentsOf: archive)
+        data.replaceSubrange(try #require(data.range(of: Data("plain".utf8))), with: Data("XXXXX".utf8))
+        try data.write(to: archive)
+        let failure = #expect(throws: Archives.Failure.self) { try Archives.extractToFolder(archive) }
+        #expect(failure?.message == "ERROR: CRC Failed : \(name)")
+    }
+
     /// Which characters a throwaway passphrase uses; it is generated per run, never written in the source.
     enum Phrase { case none, ascii, unicode }
 
@@ -337,7 +376,11 @@ struct ArchivesTests {
             } catch let needed as Archives.PasswordRequired {
                 #expect(!needed.wasWrong)
             }
-            #expect(throws: Archives.PasswordRequired.self) { try Archives.extractToFolder(archive, password: "nope") }
+            // With progress, as the app extracts: 7-Zip then prints its errors between percentages.
+            let needed = #expect(throws: Archives.PasswordRequired.self) {
+                try Archives.extractToFolder(archive, password: "nope", progress: TransferProgress())
+            }
+            #expect(needed?.wasWrong == true)
         }
         let out = try Archives.extractToFolder(archive, password: options.password)
         #expect(out.lastPathComponent == "My Docs")
