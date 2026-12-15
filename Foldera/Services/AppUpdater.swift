@@ -39,6 +39,8 @@ final class AppUpdater {
         observation = controller.updater.observe(\.canCheckForUpdates, options: [.initial, .new]) { [weak self] updater, _ in
             MainActor.assumeIsolated { self?.canCheckForUpdates = updater.canCheckForUpdates }
         }
+        // Every launch checks, not only one that is due. Sparkle allows this only straight after starting.
+        if starting, automaticallyChecks { updater.checkForUpdatesInBackground() }
     }
 
     func checkForUpdates() {

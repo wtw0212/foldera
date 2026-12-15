@@ -10,6 +10,8 @@
 	<string>$(SPARKLE_PUBLIC_KEY)</string>
 	<key>SUEnableAutomaticChecks</key>
 	<true/>
+	<key>SUScheduledCheckInterval</key>
+	<integer>3600</integer>
 	<key>SUAutomaticallyUpdate</key>
 	<false/>
 	<key>SURequireSignedFeed</key>
