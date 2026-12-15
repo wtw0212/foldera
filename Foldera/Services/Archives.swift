@@ -171,9 +171,9 @@ nonisolated enum Archives {
         }
     }
 
-    /// Every 7-Zip password error says "Wrong password"; "encrypted" alone also matches paths in other errors.
+    /// Matches 7-Zip's own wording where it prints it, because its errors also contain the archive's path and item names.
     private static func isPasswordFailure(_ failure: Failure) -> Bool {
-        failure.message.localizedCaseInsensitiveContains("wrong password")
+        failure.message.contains(#/(?m)^ERROR: ([\w ]+ in encrypted \w+\. )?Wrong password|^(ERROR: /.* : )?Cannot open encrypted archive\. Wrong password\?$/#)
     }
 
     // MARK: Browse
