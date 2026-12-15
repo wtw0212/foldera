@@ -81,7 +81,8 @@ final class Thumbnails {
         guard !failed.contains(key) else { return nil }
 
         guard let file = item.url.isInArchive ? await ArchivePreviews.shared.file(for: item.url) : item.url else { return nil }
-        let request = QLThumbnailGenerator.Request(
+        // Cancelling from another thread is what the generator is made for, but Xcode 26's SDK doesn't mark the request Sendable.
+        nonisolated(unsafe) let request = QLThumbnailGenerator.Request(
             fileAt: file,
             size: CGSize(width: size, height: size),
             scale: scale,
