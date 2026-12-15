@@ -63,6 +63,7 @@
 "Eject" = "Eject";
 "Ejecting…" = "Ejecting…";
 "Ejecting %@…" = "Ejecting %@…";
+"Its folder is being renamed too" = "Its folder is being renamed too";
 "“%@” has been ejected. You can safely remove the device." = "“%@” has been ejected. You can safely remove the device.";
 "Dismiss" = "Dismiss";
 "Enclosing Folder" = "Enclosing Folder";

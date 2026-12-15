@@ -251,6 +251,37 @@ struct BrowserArchiveTests {
         return archive
     }
 
+    @Test func aTabKeepsItsArchivesListingUntilItLeaves() async throws {
+        let directory = try TestDirectory(), preferences = try TestPreferences()
+        let archive = try makeNotesArchive(in: directory)
+        let tab = BrowserTab(url: ArchiveLocation(archive: archive).url, settings: AppSettings(defaults: preferences.defaults))
+        try await eventually { tab.items.map(\.name) == ["Notes"] }
+        ArchiveCatalog.shared.release(archive)
+        #expect(ArchiveCatalog.shared.listing(of: archive) != nil)
+        tab.navigate(to: ArchiveLocation(archive: archive, path: "Notes").url)
+        try await eventually { tab.items.count == 3 }
+        ArchiveCatalog.shared.release(archive)
+        #expect(ArchiveCatalog.shared.listing(of: archive) != nil)
+        tab.navigate(to: BrowserTab.thisMacURL)
+        #expect(ArchiveCatalog.shared.listing(of: archive) == nil)
+    }
+
+    /// `tar -cf x.tar ./folder/file` lists only "./folder/file"; 7-Zip knows the folder only as "./folder".
+    @Test func foldersImpliedByDotPrefixedPathsCanBeExtracted() throws {
+        let directory = try TestDirectory()
+        try directory.file("src/dir/sub/a.txt", contents: "a")
+        let archive = directory.path("dots.tar"), tar = Process()
+        tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+        tar.arguments = ["-c", "-f", archive.path, "-C", directory.path("src").path, "./dir/sub/a.txt"]
+        try tar.run()
+        tar.waitUntilExit()
+        let catalog = ArchiveCatalog(), location = ArchiveLocation(archive: archive, path: "dir")
+        #expect(try catalog.children(of: location).map(\.path) == ["dir/sub"])
+        let created = try ArchiveDirectory.extractKeepingBoth([location], from: archive, into: directory.folder("out"), catalog: catalog)
+        #expect(created == [directory.path("out/dir")])
+        #expect(try String(contentsOf: directory.path("out/dir/sub/a.txt"), encoding: .utf8) == "a")
+    }
+
     @Test func extractingReportsProgressAndCancellingCleansUp() async throws {
         let directory = try TestDirectory()
         let archive = try makeNotesArchive(in: directory)
@@ -347,10 +378,11 @@ struct BrowserArchiveTests {
         let photoEntry = try #require(ArchiveCatalog.shared.children(of: ArchiveLocation(archive: photoArchive, path: "Notes")).first { $0.name == "photo.png" })
         let photo = FileItem(archiveEntry: photoEntry, in: photoArchive)
         #expect(await Thumbnails.shared.load(for: photo, size: 64, scale: 1) != nil)
-        #expect(Thumbnails.shared.cached(for: photo, size: 64) != nil)
+        #expect(Thumbnails.shared.cached(for: photo, size: 64, scale: 1) != nil)
+        #expect(Thumbnails.shared.cached(for: photo, size: 64, scale: 2) == nil, "a Retina window needs its own")
         try FileManager.default.removeItem(at: photoArchive)
         try Archives.compress([source], format: .sevenZip, to: photoArchive)
-        #expect(Thumbnails.shared.cached(for: photo, size: 64) == nil)
+        #expect(Thumbnails.shared.cached(for: photo, size: 64, scale: 1) == nil)
         #expect(ArchivePreviews.shared.cachedFile(for: photo.url) == nil)
     }
 

@@ -117,6 +117,7 @@ final class CloudDrives {
         let folder = url.lastPathComponent
         guard display == folder else { return display } // the provider supplied a nicer name
         let parts = folder.split(separator: "-", maxSplits: 1).map(String.init)
+        guard !parts.isEmpty else { return folder } // only dashes
         let provider = providers.first { $0.folderPrefix == parts[0] }?.name ?? parts[0]
         guard parts.count == 2, parts[1] != parts[0] else { return provider } // "Box-Box" → "Box"
         return "\(provider) - \(parts[1])"

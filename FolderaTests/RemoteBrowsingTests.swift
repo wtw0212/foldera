@@ -219,7 +219,14 @@ struct RemoteBrowsingTests {
         try FileManager.default.removeItem(at: pending)
         await waiting.uploadChanges()
 
+        // An editor may delete the file just before writing it again.
         try FileManager.default.removeItem(at: local)
+        await editing.uploadChanges()
+        try Data("v4".utf8).write(to: local)
+        await editing.uploadChanges()
+        #expect(try String(contentsOf: remote, encoding: .utf8) == "v4" && editing.sessions.count == 1)
+        try FileManager.default.removeItem(at: local)
+        await editing.uploadChanges()
         await editing.uploadChanges()
         #expect(editing.sessions.isEmpty)
         await #expect(throws: RemoteError.self) { try await editing.open(try #require(URL(string: "sftp://nouser/x"))) }

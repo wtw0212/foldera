@@ -109,7 +109,8 @@ final class FolderTree {
         func visit(_ url: URL, depth: Int, key: String) {
             guard expanded.contains(key) else { return }
             for child in children[key] ?? [] {
-                let childKey = key + "/" + child.lastPathComponent
+                // "//" is in no path, so a subfolder's key is never that of a pinned folder of its own.
+                let childKey = key + "//" + child.lastPathComponent
                 result.append(Row(url: child, depth: depth, key: childKey))
                 visit(child, depth: depth + 1, key: childKey)
             }

@@ -149,7 +149,7 @@ struct ConnectServerSheet: View {
                     .keyboardShortcut(.cancelAction)
                 Button(L10n.text("Connect"), action: connect)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(URL(string: address.trimmingCharacters(in: .whitespaces))?.scheme == nil)
+                    .disabled(address.allSatisfy(\.isWhitespace))
             }
         }
         .font(Theme.font)

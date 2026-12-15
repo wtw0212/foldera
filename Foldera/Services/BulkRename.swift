@@ -96,13 +96,15 @@ nonisolated enum BulkRename {
         }
     }
 
-    /// Problems by index: invalid names, duplicates within the batch, and clashes with other items on disk.
+    /// Problems by index: invalid names, duplicates within the batch, clashes with other items on disk, and items inside a
+    /// folder that is renamed too (search results): their new paths would be gone once the folder has its new name.
     static func problems(for items: [Item], newNames: [String]) -> [Int: String] {
         var problems: [Int: String] = [:]
         let renamedPaths = Set(items.map { $0.url.path.lowercased() })
+        let renamedFolders = Set(zip(items, newNames).filter { $0.url.lastPathComponent != $1 }.map(\.0.url.path))
         var seen: [String: Int] = [:]
         for (index, name) in newNames.enumerated() {
-            let trimmed = name.trimmingCharacters(in: .whitespaces)
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty || trimmed == "." || trimmed == ".." {
                 problems[index] = "Name can’t be empty"
                 continue
@@ -124,8 +126,13 @@ nonisolated enum BulkRename {
                 seen[key] = index
             }
             // An existing item that isn't part of this rename would be overwritten.
-            if !renamedPaths.contains(key), FileManager.default.fileExists(atPath: target.path) {
+            if !renamedPaths.contains(key), FileOperations.exists(target) {
                 problems[index] = "An item with this name already exists"
+            }
+            if name != items[index].url.lastPathComponent {
+                var folder = items[index].url.deletingLastPathComponent()
+                while folder.path != "/", !renamedFolders.contains(folder.path) { folder.deleteLastPathComponent() }
+                if folder.path != "/" { problems[index] = "Its folder is being renamed too" }
             }
         }
         return problems

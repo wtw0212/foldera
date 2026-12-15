@@ -124,6 +124,10 @@ struct FileViewInteractionTests {
         #expect(!FileOperations.exists(directory.path("cancelled.txt")))
         renamer.controlTextDidEndEditing(Notification(name: NSControl.textDidEndEditingNotification))
         #expect(finishes == 2)
+        renamer.begin(field: field, item: FileItem(url: directory.path("after.txt")), showExtensions: false, tab: tab) { editing = $0 }
+        field.stringValue = " "
+        renamer.controlTextDidEndEditing(Notification(name: NSControl.textDidEndEditingNotification))
+        #expect(finishes == 3 && FileOperations.exists(directory.path("after.txt")), "a blank name would leave a hidden .txt")
     }
 
     @Test func selectionBoxIsTransparentToMouseEventsAndUsesTheAccentColor() {

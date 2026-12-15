@@ -24,7 +24,8 @@ nonisolated struct ArchiveEntry: Hashable, Sendable {
             if part == ".." { return nil }
             parts.append(part)
         }
-        return parts.isEmpty ? nil : parts.joined(separator: "/")
+        let path = parts.joined(separator: "/")
+        return path.isEmpty ? nil : path == raw ? raw : path // the same string, so an entry keeps one copy of it
     }
 }
 
@@ -132,21 +133,52 @@ nonisolated struct ArchiveSignature: Hashable, Sendable {
     }
 }
 
-/// Archive listings for browsing, read once and kept while the archive file is unchanged, and the
-/// passwords typed for them this session (in memory only).
+/// Archive listings for browsing, and the passwords typed for them this session (in memory only). A listing is read once
+/// and kept, while the archive file is unchanged, as long as a tab holds it and for `keepTime` after its last use.
 nonisolated final class ArchiveCatalog: @unchecked Sendable {
     static let shared = ArchiveCatalog()
 
-    private struct Listing {
-        let signature: ArchiveSignature
+    final class Listing: Sendable {
+        fileprivate let signature: ArchiveSignature
         /// Every item, including folders that only appear as part of other items' paths, by folder.
-        let children: [String: [ArchiveEntry]]
-        let entries: [String: ArchiveEntry]
+        fileprivate let children: [String: [ArchiveEntry]]
+        fileprivate let entries: [String: ArchiveEntry]
+
+        fileprivate init(signature: ArchiveSignature, children: [String: [ArchiveEntry]], entries: [String: ArchiveEntry]) {
+            (self.signature, self.children, self.entries) = (signature, children, entries)
+        }
     }
 
+    private struct Cached {
+        weak var listing: Listing?
+        /// The same listing, until it is released.
+        var recent: Listing?
+        let use: Int
+    }
+
+    private let keepTime: TimeInterval
     private let lock = NSLock()
-    private var listings: [String: Listing] = [:]
+    private var listings: [String: Cached] = [:]
+    private var uses = 0
     private var passwords: [String: String] = [:]
+
+    init(keepTime: TimeInterval = 30) { self.keepTime = keepTime }
+
+    /// For a tab to hold while it shows the archive: reading the listing again takes seconds for a large one.
+    func listing(of archive: URL) -> Listing? { lock.withLock { listings[archive.standardizedFileURL.path]?.listing } }
+
+    /// Lets go of the listing, which is freed unless a tab holds it.
+    func release(_ archive: URL) { release(archive.standardizedFileURL.path, use: nil) }
+
+    private func release(_ key: String, use: Int?) {
+        let freed = lock.withLock {
+            guard let cached = listings[key], use == nil || use == cached.use else { return nil as Listing? }
+            listings[key]?.recent = nil
+            return cached.recent
+        }
+        withExtendedLifetime(freed) {} // a large one takes a while to free, so not inside the lock
+        lock.withLock { if listings[key]?.listing == nil { listings[key] = nil } }
+    }
 
     func password(for archive: URL) -> String? { lock.withLock { passwords[archive.standardizedFileURL.path] } }
 
@@ -168,37 +200,50 @@ nonisolated final class ArchiveCatalog: @unchecked Sendable {
     /// archive when `paths` is empty. Nil when the listing can't be read, e.g. without its password.
     func unpackedSize(of paths: [String], in archive: URL) -> Int64? {
         guard let listing = try? listing(for: archive) else { return nil }
-        let files = listing.entries.values.filter { !$0.isDirectory }
-        let chosen = paths.isEmpty ? files : files.filter { file in
-            paths.contains { file.path == $0 || file.path.hasPrefix($0 + "/") }
+        let chosen = Set(paths)
+        return listing.entries.values.reduce(0) { total, entry in
+            guard !entry.isDirectory, let size = entry.size else { return total }
+            var path = entry.path
+            while !chosen.isEmpty, !chosen.contains(path) {
+                path = ArchiveLocation.parent(of: path)
+                if path.isEmpty { return total }
+            }
+            return total + size
         }
-        return chosen.reduce(0) { $0 + ($1.size ?? 0) }
     }
 
     /// The listed item at `path`, if the archive has been read.
     func entry(_ path: String, in archive: URL) -> ArchiveEntry? {
-        lock.withLock { listings[archive.standardizedFileURL.path]?.entries[path] }
+        listing(of: archive)?.entries[path]
     }
 
     private func listing(for archive: URL) throws -> Listing {
         let key = archive.standardizedFileURL.path
         let signature = try ArchiveSignature(archive)
-        if let cached = lock.withLock({ listings[key] }), cached.signature == signature { return cached }
-        let listing = Self.index(try Archives.list(archive, password: password(for: archive)), signature: signature)
-        lock.withLock { listings[key] = listing }
+        let cached = self.listing(of: archive)
+        let listing = try cached?.signature == signature ? cached!
+            : Self.index(Archives.list(archive, password: password(for: archive)), signature: signature)
+        let use = lock.withLock {
+            uses += 1
+            listings[key] = Cached(listing: listing, recent: listing, use: uses)
+            return uses
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + keepTime) { [weak self] in self?.release(key, use: use) }
         return listing
     }
 
     private static func index(_ listed: [ArchiveEntry], signature: ArchiveSignature) -> Listing {
-        var entries: [String: ArchiveEntry] = [:]
+        var entries = [String: ArchiveEntry](minimumCapacity: listed.count)
         for entry in listed where entries[entry.path] == nil || entry.isDirectory {
             entries[entry.path] = entry
         }
         // Zips often leave folders out and only list the files in them.
         for entry in listed {
             var parent = entry.parent
+            // 7-Zip finds the folders of "./a/b.txt" only as "./a".
+            let prefix = entry.rawPath.hasSuffix(entry.path) ? entry.rawPath.dropLast(entry.path.count) : ""
             while !parent.isEmpty, entries[parent] == nil {
-                entries[parent] = ArchiveEntry(rawPath: parent, path: parent, isDirectory: true, isSymlink: false, size: nil, modified: nil)
+                entries[parent] = ArchiveEntry(rawPath: prefix + parent, path: parent, isDirectory: true, isSymlink: false, size: nil, modified: nil)
                 parent = ArchiveLocation.parent(of: parent)
             }
         }
@@ -211,7 +256,7 @@ nonisolated final class ArchiveCatalog: @unchecked Sendable {
 nonisolated extension FileItem {
     init(archiveEntry entry: ArchiveEntry, in archive: URL) {
         let name = entry.name
-        let type = entry.isDirectory ? UTType.folder : UTType(filenameExtension: (name as NSString).pathExtension)
+        let type = TypeNames.shared(entry.isDirectory ? .folder : UTType(filenameExtension: (name as NSString).pathExtension))
         url = ArchiveLocation(archive: archive, path: entry.path).url
         self.name = name
         isDirectory = entry.isDirectory
@@ -221,8 +266,8 @@ nonisolated extension FileItem {
         size = entry.size
         dateModified = entry.modified
         dateCreated = nil
-        kind = entry.isDirectory ? "Folder" : TypeNames.name(of: type)
-        contentType = type
+        kind = entry.isDirectory ? "Folder" : type.name
+        contentType = type.type
     }
 }
 

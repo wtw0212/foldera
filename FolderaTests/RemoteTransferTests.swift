@@ -126,6 +126,49 @@ struct RemoteTransferTests {
         #expect(clipboard.cutURLs == [sourceURL] && clipboard.canPaste, "a move that never committed remains on Cut")
     }
 
+    @Test func parallelWorkKeepsItsOrderAndStopsAtTheFirstFailure() async throws {
+        let running = Counter()
+        let doubled = try await inParallel(Array(0..<100), limit: 4) { item in
+            running.enter()
+            try await Task.sleep(for: .milliseconds(item % 3))
+            running.leave()
+            return item * 2
+        }
+        #expect(doubled == (0..<100).map { $0 * 2 } && (2...4).contains(running.most))
+
+        let started = Counter()
+        await #expect(throws: RemoteError.failed("7")) {
+            try await inParallel(Array(0..<1_000), limit: 4) { item in
+                started.enter()
+                if item == 7 { throw RemoteError.failed("7") }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+        #expect(started.total < 50)
+    }
+
+    private nonisolated final class Counter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var now = 0
+        private(set) var most = 0, total = 0
+        func enter() { lock.withLock { now += 1; total += 1; most = max(most, now) } }
+        func leave() { lock.withLock { now -= 1 } }
+    }
+
+    /// Search results can hold items with the same name from different folders.
+    @Test(arguments: [false, true])
+    func itemsWithTheSameNameAreAllKept(replacing: Bool) async throws {
+        let endpoint = uniqueEndpoint(), local = try TestDirectory(), remote = try TestDirectory()
+        installFakeServer(endpoint)
+        if replacing { try remote.file("report.pdf", contents: "old") }
+        let errors = ErrorCollector()
+        let sources = [try local.file("a/report.pdf", contents: "A"), try local.file("b/report.pdf", contents: "B")]
+        let result = await transfers(choice: .alertFirstButtonReturn).run(.copy, sources, into: endpoint.url(path: remote.url.path))
+        #expect(result.error == nil && errors.errors.isEmpty)
+        #expect(try String(contentsOf: remote.path("report.pdf"), encoding: .utf8) == "A")
+        #expect(try String(contentsOf: remote.path("report (2).pdf"), encoding: .utf8) == "B")
+    }
+
     @Test func downloadsReuseDirectoryListingMetadata() async throws {
         let endpoint = uniqueEndpoint(), source = try TestDirectory(), destination = try TestDirectory()
         let errors = ErrorCollector()

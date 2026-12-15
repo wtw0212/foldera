@@ -33,6 +33,18 @@ struct FileClipboardTests {
         #expect(clipboard.cutURLs == [b] && pastedURLs == [b])
     }
 
+    @Test func pastingACutTwiceMovesItOnce() async throws {
+        defer { pasteboard.clearContents() }
+        let directory = try TestDirectory()
+        let file = try directory.file("file.txt"), destination = try directory.folder("dest")
+        let clipboard = FileClipboard(pasteboard: pasteboard)
+        clipboard.cut([file])
+        async let first = clipboard.paste(into: destination)
+        async let second = clipboard.paste(into: destination)
+        let results = await [first, second].flatMap(\.results)
+        #expect(results.map(\.lastPathComponent) == ["file.txt"] && !FileOperations.exists(file) && !clipboard.canPaste)
+    }
+
     @Test func cancelledOrNoOpMovePreservesCutItems() {
         defer { pasteboard.clearContents() }
         let clipboard = FileClipboard(pasteboard: pasteboard)

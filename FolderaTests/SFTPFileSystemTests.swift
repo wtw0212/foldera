@@ -6,6 +6,32 @@ import Testing
 /// Real SFTP against a local OpenSSH server.
 @Suite(.serialized)
 struct SFTPFileSystemTests {
+    @Test func filesCopiedTogetherShareTheRequestsInFlight() async throws {
+        #expect([0, 1, 2, 8, 100].map(SFTPFileSystem.share(of:)) == [32, 32, 16, 4, 1])
+        let server = try LocalSSHServer(), remote = try TestDirectory(), local = try TestDirectory()
+        let sftp = try await server.connect()
+        // Larger than a file's share, so each is copied in several rounds; every byte has to land in its place.
+        let files = try (0..<8).map { index in
+            let contents = Data((0..<(3_000_000 + index * 4_099)).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ $0 >> 8 &+ index) })
+            let url = local.path("\(index)")
+            try contents.write(to: url)
+            return (url: url, contents: contents)
+        }
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for file in files {
+                let path = remote.path(file.url.lastPathComponent)
+                group.addTask {
+                    try await sftp.upload(file.url, to: path.path) { _ in }
+                    try await sftp.download(path.path, to: path.appendingPathExtension("back")) { _ in }
+                }
+            }
+            try await group.waitForAll()
+        }
+        for file in files {
+            #expect(try Data(contentsOf: remote.path(file.url.lastPathComponent + ".back")) == file.contents)
+        }
+    }
+
     @Test(arguments: [false, true])
     func destinationConflictsRetainOriginalsOverSFTP(isStaging: Bool) async throws {
         let server = try LocalSSHServer(), remote = try TestDirectory(), local = try TestDirectory()
@@ -229,6 +255,25 @@ struct SFTPFileSystemTests {
         let offered = keys.map { String(openSSHPublicKey: $0.publicKey).split(separator: " ") }
         #expect(offered.map { String($0[0]) } == ["rsa-sha2-512", "rsa-sha2-256", "ssh-rsa"])
         #expect(offered.allSatisfy { $0[1] == expectedBlob })
+    }
+
+    @Test func onlyPlainNamesAreItemsOfAFolder() {
+        #expect(["a", "...", "a b", ".hidden", "é"].allSatisfy(SFTPFileSystem.isChildName))
+        #expect(!["", ".", "..", "/", "../x", "a/b", "a\0b"].contains(where: SFTPFileSystem.isChildName))
+    }
+
+    /// macOS's ssh-keygen drops the scalar's leading zeros, so about half of its P-521 keys are a byte short.
+    @Test func shortECDSAScalarsAreRead() throws {
+        let directory = try TestDirectory()
+        for index in 0..<8 {
+            let key = directory.path("key\(index)")
+            let keygen = Process()
+            keygen.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
+            keygen.arguments = ["-q", "-t", "ecdsa", "-b", "521", "-m", "PEM", "-N", "", "-f", key.path]
+            try keygen.run()
+            keygen.waitUntilExit()
+            #expect(throws: Never.self) { try SSHPrivateKey.privateKeys(try String(contentsOf: key, encoding: .utf8), passphrase: nil) }
+        }
     }
 
     @Test(arguments: ["rsa-sha2-512", "rsa-sha2-256", "ssh-rsa"])

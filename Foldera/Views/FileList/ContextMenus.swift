@@ -33,7 +33,7 @@ enum ContextMenus {
             }
             menu.add(L10n.text("Remove from Recent"), symbol: "clock.badge.xmark") { tab.removeSelectionFromRecent() }
         } else {
-            menu.add(items.count > 1 ? L10n.format("rename.items.menu", items.count) : L10n.text("Rename"), symbol: "character.cursor.ibeam") { tab.beginRename() }
+            menu.add(items.count > 1 ? L10n.format("rename.items.menu", items.count) : L10n.text("Rename"), symbol: "character.cursor.ibeam", enabled: tab.canRename) { tab.beginRename() }
             menu.add(L10n.text("Delete"), symbol: "trash") { tab.trashSelection() }
         }
         menu.addSeparator()

@@ -99,7 +99,7 @@ final class ExplorerWindowModel {
         guard !urls.isEmpty else { return }
         if let archive = source.url.archiveLocation?.archive {
             // Archives are read-only: F5 extracts the items into the other pane, F6 does nothing.
-            if kind == .copy { source.extract(urls.compactMap(\.archiveLocation), from: archive, into: target.url) }
+            if kind == .copy, !target.isRemote { source.extract(urls.compactMap(\.archiveLocation), from: archive, into: target.url) }
             return
         }
         let destination = target.url
@@ -155,11 +155,10 @@ final class ExplorerWindowModel {
         activeTabID = number >= 9 ? tabs[tabs.count - 1].id : tabs[min(number, tabs.count) - 1].id
     }
 
-    func moveTab(_ id: BrowserTab.ID, before target: BrowserTab.ID) {
-        guard id != target, let from = tabs.firstIndex(where: { $0.id == id }) else { return }
-        let tab = tabs.remove(at: from)
-        let to = tabs.firstIndex { $0.id == target } ?? tabs.endIndex
-        tabs.insert(tab, at: to)
+    /// Puts a tab in `target`'s place: before it when coming from its right, after it when coming from its left.
+    func moveTab(_ id: BrowserTab.ID, to target: BrowserTab.ID) {
+        guard let from = tabs.firstIndex(where: { $0.id == id }), let to = tabs.firstIndex(where: { $0.id == target }) else { return }
+        tabs.insert(tabs.remove(at: from), at: to)
     }
 
     func focusSearch() {

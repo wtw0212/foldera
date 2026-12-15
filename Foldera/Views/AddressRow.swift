@@ -72,8 +72,13 @@ private struct AddressBar: View {
                         }
                     }
             } else {
-                Breadcrumbs(model: model, tab: tab)
-                    .padding(.leading, 6)
+                // Finding out which folders fit is slow. The reader accepts any size without asking, so it happens when the
+                // path or the width changes, not each time something else in the window (a selection) changes the layout.
+                GeometryReader { area in
+                    Breadcrumbs(model: model, tab: tab)
+                        .padding(.leading, 6)
+                        .frame(width: area.size.width, height: area.size.height, alignment: .leading)
+                }
             }
         }
         .frame(maxWidth: .infinity, minHeight: 32, maxHeight: 32, alignment: .leading)
@@ -135,9 +140,12 @@ private struct AddressBar: View {
             let path = ((location.displayPath + "/" + expanded) as NSString).standardizingPath
             if openPath(path) { return }
         }
-        if AddressCommand.runBuiltIn(input, in: tab.url) { return }
-        if openPath(tab.url.appendingPathComponent(expanded).standardizedFileURL.path) { return }
-        if AddressCommand.runFallback(input, in: tab.url) { return }
+        // This Mac, Network and Recent aren't folders; neither is the inside of an archive.
+        let folder = tab.url.isFileURL ? tab.url
+            : tab.url.archiveLocation?.archive.deletingLastPathComponent() ?? FileManager.default.homeDirectoryForCurrentUser
+        if AddressCommand.runBuiltIn(input, in: folder) { return }
+        if openPath(folder.appendingPathComponent(expanded).standardizedFileURL.path) { return }
+        if AddressCommand.runFallback(input, in: folder) { return }
         notFound(input)
     }
 

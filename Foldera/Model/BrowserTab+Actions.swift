@@ -8,6 +8,8 @@ extension BrowserTab {
 
     var hasSelection: Bool { !selection.isEmpty }
     var canPaste: Bool { acceptsItems && clipboard.canPaste }
+    /// Servers have no bulk rename.
+    var canRename: Bool { hasSelection && !isRecent && !isInsideArchive && !(isRemote && selection.count > 1) }
 
     /// Opens an item: folders navigate in place, everything else opens with its default app.
     func open(_ item: FileItem) {
@@ -83,7 +85,7 @@ extension BrowserTab {
     func beginRename(_ url: URL? = nil) {
         guard !isRecent, !isInsideArchive else { return }
         if url == nil, selection.count > 1 {
-            bulkRenameItems = selectedItems
+            if canRename { bulkRenameItems = selectedItems }
             return
         }
         guard let target = (url ?? selectedItems.first?.url)?.normalizedFileURL else { return }
@@ -371,8 +373,8 @@ extension BrowserTab {
 
     func openInTerminal() {
         if isRemote { return remoteOpenInTerminal() }
-        guard acceptsItems, let terminal = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") else { return }
-        NSWorkspace.shared.open([url], withApplicationAt: terminal, configuration: NSWorkspace.OpenConfiguration())
+        guard acceptsItems else { return }
+        AddressCommand.openTerminal(at: url)
     }
 
     /// Opens the Finder "Get Info" window, the closest macOS equivalent of Explorer's Properties.

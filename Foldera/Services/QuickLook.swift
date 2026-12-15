@@ -8,6 +8,8 @@ final class QuickLook: NSObject, QLPreviewPanelDataSource {
     var urls: () -> [URL] = { [] }
     /// The selection as the view gives it, archive items included.
     private var selection: () -> [URL] = { [] }
+    /// What the panel was last told about; it then asks for each item in turn.
+    private var shown: [URL] = []
 
     private var panel: QLPreviewPanel? { QLPreviewPanel.sharedPreviewPanelExists() ? QLPreviewPanel.shared() : nil }
 
@@ -39,11 +41,11 @@ final class QuickLook: NSObject, QLPreviewPanelDataSource {
     }
 
     func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {
-        urls().count
+        shown = urls()
+        return shown.count
     }
 
     func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> (any QLPreviewItem)! {
-        let urls = urls()
-        return index < urls.count ? urls[index] as NSURL : nil
+        shown.indices.contains(index) ? shown[index] as NSURL : nil
     }
 }

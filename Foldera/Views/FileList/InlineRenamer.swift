@@ -51,7 +51,9 @@ final class InlineRenamer: NSObject, NSTextFieldDelegate {
         self.session = nil
         let newName = session.field.stringValue + (session.keepExtension.map { ".\($0)" } ?? "")
         session.setEditing(false)
-        if cancelled || newName == session.url.lastPathComponent {
+        // With the extension hidden, a blank name would leave only ".txt", a hidden file.
+        let isBlank = session.field.stringValue.allSatisfy(\.isWhitespace)
+        if cancelled || isBlank || newName == session.url.lastPathComponent {
             session.tab?.renameRequest = nil
         } else {
             session.tab?.commitRename(of: session.url, to: newName)

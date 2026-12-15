@@ -39,12 +39,9 @@ extension BrowserTab {
     func remoteDeleteSelection() {
         let items = selectedItems
         guard !items.isEmpty, Self.confirmRemoteDelete(items.map(\.name)) else { return }
-        runRemote { system, _ in
-            for item in items {
-                if let entry = try await system.unfollowedEntry(at: item.url.remotePath) {
-                    try await system.removeRecursively(entry)
-                }
-            }
+        let paths = Set(items.map(\.url.remotePath))
+        runRemote { system, directory in
+            try await system.removeRecursively(system.list(directory).filter { paths.contains($0.path) })
             return ""
         } then: { _, _ in
             self.selection = []
@@ -114,10 +111,11 @@ extension BrowserTab {
         then: @escaping (RemoteEndpoint, String) -> Void
     ) {
         guard let endpoint = url.remoteEndpoint else { return }
-        let directory = url.remotePath
+        let origin = url, directory = url.remotePath
         Task {
             do {
                 let result = try await RemoteConnections.shared.perform(endpoint) { try await body($0, directory) }
+                guard url == origin else { return } // the tab shows another folder by now
                 // Selection first: the reload keeps whatever is selected when it starts.
                 then(endpoint, result)
                 reload()

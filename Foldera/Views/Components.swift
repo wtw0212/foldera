@@ -172,14 +172,14 @@ extension View {
 /// Runs `action` on a middle-click (mouse button 3) inside the view. Watches events instead of
 /// hit-testing, so SwiftUI's own clicks, hover and drags pass through untouched.
 private struct MiddleClickCatcher: NSViewRepresentable {
-    let action: () -> Void
+    let action: (NSWindow?) -> Void
 
     func makeNSView(context: Context) -> CatcherView { CatcherView() }
 
     func updateNSView(_ view: CatcherView, context: Context) { view.action = action }
 
     final class CatcherView: NSView {
-        var action: (() -> Void)?
+        var action: ((NSWindow?) -> Void)?
         private var monitor: Any?
 
         /// SwiftUI hosts don't clip `visibleRect`, so check our bounds and, for rows in a
@@ -199,7 +199,7 @@ private struct MiddleClickCatcher: NSViewRepresentable {
             guard window != nil else { return }
             monitor = NSEvent.addLocalMonitorForEvents(matching: .otherMouseUp) { [weak self] event in
                 guard let self, event.buttonNumber == 2, event.window === self.window, self.contains(event.locationInWindow) else { return event }
-                self.action?()
+                self.action?(self.window)
                 return nil
             }
         }
@@ -208,6 +208,11 @@ private struct MiddleClickCatcher: NSViewRepresentable {
 
 extension View {
     func onMiddleClick(perform action: @escaping () -> Void) -> some View {
+        onMiddleClick { _ in action() }
+    }
+
+    /// `action` gets the window clicked in; a middle click doesn't make it the key window.
+    func onMiddleClick(perform action: @escaping (NSWindow?) -> Void) -> some View {
         overlay(MiddleClickCatcher(action: action))
     }
 }

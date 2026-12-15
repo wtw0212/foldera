@@ -56,8 +56,12 @@ final class NetworkBrowser {
         self.canBrowse = canBrowse
     }
 
+    /// Network pages on screen; the last one to go stops browsing.
+    @ObservationIgnored private var viewers = 0
+
     /// Starts browsing. macOS asks for local network access the first time.
     func start() {
+        viewers += 1
         guard canBrowse, browsers.isEmpty else { return }
         isBrowsing = true
         for service in Service.allCases {
@@ -75,6 +79,8 @@ final class NetworkBrowser {
     }
 
     func stop() {
+        viewers = max(0, viewers - 1)
+        guard viewers == 0 else { return }
         browsers.forEach { $0.cancel() }
         browsers = []
         isBrowsing = false

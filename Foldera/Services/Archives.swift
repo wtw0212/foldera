@@ -153,7 +153,8 @@ nonisolated enum Archives {
             // The password goes in on stdin, so it never shows up in the process list. Without one,
             // 7-Zip reads an empty line and reports a wrong password for encrypted archives.
             // -spd: entry names are matched literally, so "*" or "?" in a name isn't a wildcard.
-            let selection = entries.isEmpty ? ["-xr!__MACOSX"] : ["-spd"]
+            // -aou: keep both of two names this disk can't tell apart ("a.txt" and "A.txt"), or the last would replace the first.
+            let selection = entries.isEmpty ? ["-xr!__MACOSX", "-aou"] : ["-spd"]
             try run(sevenZip, ["x", "-y", "-spod", "-bso0", meter == nil ? "-bsp0" : "-bsp1"] + selection + ["-o" + directory.path, "--", archive.path] + entries,
                     input: (password ?? "") + "\n", meter: meter, handleLine: percentLine(meter))
         } catch let failure as Failure where isPasswordFailure(failure) {
@@ -189,21 +190,35 @@ nonisolated enum Archives {
     /// names are encrypted needs its password for this; one with only encrypted contents doesn't.
     static func list(_ archive: URL, password: String? = nil) throws -> [ArchiveEntry] {
         guard let sevenZip else { throw Failure(message: "7-Zip isn’t available.") }
-        let output: String
+        // Read line by line: the whole text is several times the size of what is kept of it.
+        var listing = ListingReader()
         do {
-            output = try run(sevenZip, ["l", "-slt", "-ba", "--", archive.path], input: (password ?? "") + "\n")
+            try run(sevenZip, ["l", "-slt", "-ba", "--", archive.path], input: (password ?? "") + "\n") { listing.read($0) }
         } catch let failure as Failure where isPasswordFailure(failure) {
             throw PasswordRequired(archive: archive, wasWrong: password != nil)
         }
-        return parseListing(output)
+        listing.finishItem()
+        return listing.entries
     }
 
     /// Reads `7zz l -slt` blocks ("Path = …", "Size = …", one blank line between items).
-    static func parseListing(_ output: String) -> [ArchiveEntry] {
-        var entries: [ArchiveEntry] = []
-        var fields: [String: String] = [:]
-        func flush() {
-            defer { fields = [:] }
+    struct ListingReader {
+        private(set) var entries: [ArchiveEntry] = []
+        private var fields: [String: String] = [:]
+
+        /// False for lines that aren't about an item, such as error messages.
+        mutating func read(_ line: String) -> Bool {
+            if line.isEmpty { finishItem(); return true }
+            guard let separator = line.range(of: " = ") else { return !fields.isEmpty }
+            let key = String(line[..<separator.lowerBound])
+            // Path is first in each block; a second one starts the next item even without a blank line.
+            if key == "Path" { finishItem() } else if fields.isEmpty { return false }
+            fields[key] = String(line[separator.upperBound...])
+            return true
+        }
+
+        mutating func finishItem() {
+            defer { fields.removeAll(keepingCapacity: true) }
             guard let raw = fields["Path"], let path = ArchiveEntry.cleanPath(raw) else { return }
             let attributes = fields["Attributes"] ?? ""
             let isDirectory = fields["Folder"] == "+" || attributes.hasPrefix("D")
@@ -211,28 +226,18 @@ nonisolated enum Archives {
                                         isSymlink: attributes.contains(" l"), size: isDirectory ? nil : fields["Size"].flatMap { Int64($0) },
                                         modified: fields["Modified"].flatMap(parseDate)))
         }
-        for line in output.split(separator: "\n", omittingEmptySubsequences: false) {
-            if line.isEmpty { flush(); continue }
-            guard let separator = line.range(of: " = ") else { continue }
-            let key = String(line[..<separator.lowerBound])
-            // Path is first in each block; a second one starts the next item even without a blank line.
-            if key == "Path", fields["Path"] != nil { flush() }
-            fields[key] = String(line[separator.upperBound...])
-        }
-        flush()
-        return entries
     }
 
     /// "2026-10-05 18:21:56.9865070", in local time.
     private static func parseDate(_ text: String) -> Date? {
-        let parts = text.split(separator: ".", maxSplits: 1)
-        guard let first = parts.first else { return nil }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        guard let date = formatter.date(from: String(first)) else { return nil }
-        let fraction = parts.count > 1 ? Double("0." + parts[1]) ?? 0 : 0
-        return date.addingTimeInterval(fraction)
+        // Not a DateFormatter: at some 30 µs a date, those of a large archive would take seconds.
+        text.withCString { text in // `rest` points into it
+            var parts = tm()
+            guard let rest = strptime(text, "%Y-%m-%d %H:%M:%S", &parts) else { return nil }
+            let fraction = strtod(rest, nil)
+            parts.tm_isdst = -1
+            return Date(timeIntervalSince1970: Double(mktime(&parts)) + fraction)
+        }
     }
 
     // MARK: Compress
@@ -452,12 +457,10 @@ nonisolated enum Archives {
 
     // MARK: Process
 
-    /// Runs a tool and waits. With a `meter`, `handleLine` sees each output line (split at "\n", "\r" and
-    /// backspaces) and returns true for progress lines, which stay out of error messages; cancelling stops the tool.
-    /// Returns the tool's output, apart from progress lines.
-    @discardableResult
+    /// Runs a tool and waits. `handleLine` sees each output line (with a `meter` also split at "\r" and backspaces, which
+    /// redraw progress) and returns true for lines that don't belong in error messages. Cancelling the `meter` stops the tool.
     private static func run(_ tool: URL, _ arguments: [String], in directory: URL? = nil, input: String? = nil,
-                            meter: CompressionMeter? = nil, handleLine: (String) -> Bool = { _ in false }) throws -> String {
+                            meter: CompressionMeter? = nil, handleLine: ((String) -> Bool)? = nil) throws {
         if meter?.isCancelled == true { throw CopyEngine.Cancelled() }
         let process = Process()
         process.executableURL = tool
@@ -485,20 +488,18 @@ nonisolated enum Archives {
             }
         }
         var kept = Data(), pending = Data()
-        let separators: Set<UInt8> = [0x0A, 0x0D, 0x08]
-        while true {
-            let chunk = output.fileHandleForReading.availableData
-            if chunk.isEmpty { break }
-            guard meter != nil else { kept.append(chunk); continue }
+        // Without the pool, every chunk read would stay in memory until the end.
+        while case let chunk = autoreleasepool(invoking: { output.fileHandleForReading.availableData }), !chunk.isEmpty {
+            guard let handleLine else { kept.append(chunk); continue }
             pending.append(chunk)
-            while let index = pending.firstIndex(where: separators.contains) {
-                let line = pending[pending.startIndex..<index]
-                pending = Data(pending[(index + 1)...])
+            let lines = pending.split(omittingEmptySubsequences: false) { $0 == 0x0A || meter != nil && ($0 == 0x0D || $0 == 0x08) }
+            pending = lines.last.map { Data($0) } ?? Data()
+            for line in lines.dropLast() {
                 let text = String(decoding: line, as: UTF8.self)
-                if !text.trimmingCharacters(in: .whitespaces).isEmpty, !handleLine(text) { kept.append(line + [0x0A]) }
+                if !handleLine(text), !text.trimmingCharacters(in: .whitespaces).isEmpty { kept.append(line + [0x0A]) }
             }
         }
-        kept.append(pending)
+        if handleLine?(String(decoding: pending, as: UTF8.self)) != true { kept.append(pending) }
         process.waitUntilExit()
         if meter?.isCancelled == true { throw CopyEngine.Cancelled() }
         guard process.terminationStatus == 0 else {
@@ -507,6 +508,5 @@ nonisolated enum Archives {
                 .replacingOccurrences(of: "tar: ", with: "")
             throw Failure(message: message?.isEmpty == false ? message! : "\(tool.lastPathComponent) failed (\(process.terminationStatus)).")
         }
-        return String(decoding: kept, as: UTF8.self)
     }
 }

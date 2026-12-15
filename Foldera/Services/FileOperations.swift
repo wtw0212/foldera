@@ -35,6 +35,13 @@ nonisolated enum FileOperations {
         }
     }
 
+    /// The same folder on disk, also when one path goes through a link or is spelled in another case.
+    static func isSameDirectory(_ a: URL, _ b: URL) -> Bool {
+        var first = stat(), second = stat()
+        guard stat(a.path, &first) == 0, stat(b.path, &second) == 0 else { return a == b }
+        return first.st_dev == second.st_dev && first.st_ino == second.st_ino
+    }
+
     static func rejectCopyIntoSource(_ source: URL, to destination: URL) throws {
         var info = stat()
         // Copying a symlink copies the link itself; only an actual source directory is traversed.
@@ -182,7 +189,9 @@ nonisolated enum FileOperations {
     }
 
     /// Returns a free URL for `name` in `directory`: "name (2)", or "name - Copy", "name - Copy (2)" when `copySuffix` is set.
-    static func uniqueURL(named name: String, in directory: URL, copySuffix: Bool = false) -> URL {
+    /// `reserved` holds lowercased names that are taken although nothing has them yet.
+    static func uniqueURL(named name: String, in directory: URL, copySuffix: Bool = false, reserved: Set<String> = []) -> URL {
+        func exists(_ url: URL) -> Bool { reserved.contains(url.lastPathComponent.lowercased()) || Self.exists(url) }
         let candidate = directory.appendingPathComponent(name)
         if !exists(candidate) { return candidate }
 

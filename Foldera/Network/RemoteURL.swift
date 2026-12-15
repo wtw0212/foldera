@@ -9,7 +9,8 @@ nonisolated struct RemoteEndpoint: Hashable, Sendable, Codable {
     var username: String
 
     init(host: String, port: Int = RemoteEndpoint.defaultPort, username: String) {
-        self.host = host.lowercased()
+        // IPv6 addresses have brackets only in URLs.
+        self.host = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
         self.port = port
         self.username = username
     }
@@ -26,10 +27,12 @@ nonisolated struct RemoteEndpoint: Hashable, Sendable, Codable {
         var components = URLComponents()
         components.scheme = "sftp"
         components.user = username
-        components.host = host
+        components.host = host.contains(":") ? "[\(host)]" : host
         if port != Self.defaultPort { components.port = port }
         components.path = RemotePath.normalize(path)
-        // Every component is set from validated parts, so this can't fail.
+        if let url = components.url { return url }
+        // A saved site can hold a host no URL allows, such as "my nas". Connecting reports it; percent-encoded it's always valid.
+        components.encodedHost = host.addingPercentEncoding(withAllowedCharacters: .alphanumerics)
         return components.url!
     }
 

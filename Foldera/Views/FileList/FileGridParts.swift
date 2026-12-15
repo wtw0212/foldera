@@ -202,6 +202,8 @@ final class FileGridItem: NSCollectionViewItem {
 
     /// The file shown, used to drop stale async thumbnails.
     var representedURL: URL?
+    /// Loading the thumbnail, until the cell moves on to another file.
+    var thumbnailTask: Task<Void, Never>?
     var cell: FileGridCell { view as! FileGridCell }
 
     override func loadView() {
@@ -219,6 +221,7 @@ final class FileGridItem: NSCollectionViewItem {
     override func prepareForReuse() {
         super.prepareForReuse()
         representedURL = nil
+        thumbnailTask?.cancel()
         cell.setEditing(false)
         cell.isHovered = false
         cell.isDropTarget = false

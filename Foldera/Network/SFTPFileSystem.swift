@@ -4,6 +4,7 @@ import Darwin
 import Foundation
 import NIOCore
 import NIOSSH
+import Synchronization
 
 /// How to sign in to an SFTP server.
 nonisolated enum SFTPCredentials: Sendable {
@@ -21,12 +22,19 @@ nonisolated final class SFTPFileSystem: RemoteFileSystem, @unchecked Sendable {
     /// Citadel splits writes at 32,000 bytes (swift-nio-ssh#99), so uploads send requests of that size.
     static let writeSize = 32_000
     /// Requests kept in flight, like OpenSSH's sftp: waiting for each reply limits a transfer to one chunk per round trip.
+    /// Files copied at the same time share them: one file alone already keeps the connection busy, and each request
+    /// holds its data in memory, with several copies on the way.
     static let pipelineDepth = 32
     /// The SSH channel window, which caps how much a download can have in flight. NIOSSH defaults to 128 KB.
     static let windowSize = 1 << 22
 
     nonisolated(unsafe) private let client: SSHClient
     private let sftp: SFTPClient
+    private let filesInTransit = Atomic(0)
+
+    /// The requests a file may have in flight now; the others' share grows as files finish.
+    private var pipelineShare: Int { Self.share(of: filesInTransit.load(ordering: .relaxed)) }
+    static func share(of files: Int) -> Int { max(1, pipelineDepth / max(1, files)) }
 
     private init(client: SSHClient, sftp: SFTPClient) {
         self.client = client
@@ -135,19 +143,23 @@ nonisolated final class SFTPFileSystem: RemoteFileSystem, @unchecked Sendable {
 
     func list(_ path: String) async throws -> [RemoteEntry] {
         let names = try await translate(path) { try await self.sftp.listDirectory(atPath: path) }
-        var entries: [RemoteEntry] = []
-        for component in names.flatMap(\.components) where component.filename != "." && component.filename != ".." {
-            let childPath = RemotePath.join(path, component.filename)
-            var entry = Self.entry(childPath, component.attributes, longname: component.longname)
-            if entry.isSymlink, let target = try? await sftp.getAttributes(at: childPath) {
-                // Links show what they point to, like Finder; deleting still removes only the link.
-                let resolved = Self.entry(childPath, target, longname: "")
-                entry = RemoteEntry(path: childPath, isDirectory: resolved.isDirectory, isSymlink: true,
-                                    size: resolved.size, modified: resolved.modified, permissions: resolved.permissions)
-            }
-            entries.append(entry)
+        var entries = names.flatMap(\.components).filter { Self.isChildName($0.filename) }
+            .map { Self.entry(RemotePath.join(path, $0.filename), $0.attributes, longname: $0.longname) }
+        // Links show what they point to, like Finder; deleting still removes only the link.
+        let links = entries.indices.filter { entries[$0].isSymlink }
+        let targets = try await inParallel(links.map { entries[$0].path }) { try? await self.entry(at: $0) }
+        for (index, target) in zip(links, targets) {
+            guard let target else { continue }
+            entries[index] = RemoteEntry(path: target.path, isDirectory: target.isDirectory, isSymlink: true,
+                                         size: target.size, modified: target.modified, permissions: target.permissions)
         }
         return entries
+    }
+
+    /// A name with "/" isn't an item of the folder: a broken or hostile server could send Delete or a download
+    /// elsewhere with "../x", or back to the same folder forever.
+    static func isChildName(_ name: String) -> Bool {
+        !name.isEmpty && name != "." && name != ".." && !name.contains("/") && !name.contains("\0")
     }
 
     func entry(at path: String) async throws -> RemoteEntry? {
@@ -205,32 +217,36 @@ nonisolated final class SFTPFileSystem: RemoteFileSystem, @unchecked Sendable {
             throw error // An occupied destination is not ours to remove.
         }
         defer { try? handle.close() }
+        filesInTransit.add(1, ordering: .relaxed)
+        defer { filesInTransit.subtract(1, ordering: .relaxed) }
         var reads: [Task<ByteBuffer, Error>] = []
         do {
             let knownSize = try? await file.readAttributes().size
-            var next: UInt64 = 0, offset: UInt64 = 0, atEnd = false
+            var next: UInt64 = 0, offset: UInt64 = 0, length = Self.chunkSize
             while true {
                 // Ask ahead up to the known size; past it, one read at a time confirms the end.
-                while !atEnd, reads.count < (knownSize.map { next < $0 } ?? true ? Self.pipelineDepth : 1) {
-                    let start = next
-                    reads.append(Task { try await file.read(from: start, length: UInt32(Self.chunkSize)) })
-                    next += UInt64(Self.chunkSize)
+                while reads.count < (knownSize.map { next < $0 } ?? true ? pipelineShare : 1) {
+                    let start = next, size = UInt32(length)
+                    reads.append(Task { try await file.read(from: start, length: size) })
+                    next += UInt64(length)
                 }
-                guard !reads.isEmpty else { break }
                 let read = reads.removeFirst()
                 var chunk = try await translate(path) { try await read.value }
                 guard chunk.readableBytes > 0, let bytes = chunk.readBytes(length: chunk.readableBytes) else {
-                    atEnd = true
-                    continue
+                    // The end. A file growing meanwhile can still have answered later reads, but what's between is missing.
+                    for later in reads { _ = try? await later.value }
+                    break
                 }
                 try handle.write(contentsOf: bytes)
                 offset += UInt64(bytes.count)
                 try written(bytes.count)
-                if bytes.count < Self.chunkSize, !atEnd {
-                    // A short read: drop what was asked after it and continue from here.
+                if bytes.count < length {
+                    // A short read: drop what was asked after it and continue from here. Some servers never send more
+                    // than 32 KB at once; asking for that from now on keeps this from happening at every chunk.
                     for later in reads { _ = try? await later.value }
                     reads.removeAll()
                     next = offset
+                    length = max(bytes.count, 32 * 1024)
                 }
             }
             let attributes = try? await file.readAttributes()
@@ -259,12 +275,14 @@ nonisolated final class SFTPFileSystem: RemoteFileSystem, @unchecked Sendable {
         nonisolated(unsafe) let file = try await translate(path) {
             try await self.sftp.openFile(filePath: path, flags: [.write, .create, .truncate])
         }
+        filesInTransit.add(1, ordering: .relaxed)
+        defer { filesInTransit.subtract(1, ordering: .relaxed) }
         var writes: [(size: Int, task: Task<Void, Error>)] = []
         do {
             var offset: UInt64 = 0
             var finished = false
             while !finished || !writes.isEmpty {
-                while !finished, writes.count < Self.pipelineDepth {
+                while !finished, writes.count < pipelineShare {
                     guard let data = try handle.read(upToCount: Self.writeSize), !data.isEmpty else {
                         finished = true
                         break

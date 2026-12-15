@@ -108,11 +108,11 @@ nonisolated enum FileSearch {
         var options: FileManager.DirectoryEnumerationOptions = [.skipsPackageDescendants]
         if !includeHidden { options.insert(.skipsHiddenFiles) }
         if scope == .folder { options.insert(.skipsSubdirectoryDescendants) }
-        // Only matches need their details (read by `FileItem`); prefetching them for every file walked
-        // would slow the search down for no benefit.
+        // With a query only matches need their details (read by `FileItem`), so prefetching them for every file walked
+        // would only slow the search down. Without one the filters need every file's, and asking one by one takes three times as long.
         guard let enumerator = FileManager.default.enumerator(
             at: root,
-            includingPropertiesForKeys: [],
+            includingPropertiesForKeys: matcher.isEmpty ? FileItem.resourceKeys : [],
             options: options,
             errorHandler: { _, _ in true } // skip unreadable folders and keep going
         ) else { return }
@@ -143,6 +143,7 @@ nonisolated enum FileSearch {
     struct Matcher {
         private let text: String
         private let pattern: NSPredicate?
+        var isEmpty: Bool { text.isEmpty }
 
         init(_ query: String) {
             text = query.trimmingCharacters(in: .whitespaces)

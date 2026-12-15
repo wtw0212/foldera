@@ -15,6 +15,8 @@ struct FileGridView: NSViewRepresentable {
     let openInNewTab: (URL) -> Void
     let openInBackgroundTab: (URL) -> Void
     var onFocus: () -> Void = {}
+    /// See `FileListView.takesFocus`.
+    var takesFocus = true
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -57,34 +59,20 @@ struct FileGridView: NSViewRepresentable {
 
         let tabChanged = coordinator.tabID != tab.id
         coordinator.tabID = tab.id
-        let presentation = Coordinator.Presentation(mode: mode, showExtensions: showExtensions, cutURLs: cutURLs, localeIdentifier: locale.identifier)
-        if tabChanged || coordinator.items != items || coordinator.presentation != presentation {
-            let modeChanged = coordinator.presentation.mode != mode
-            coordinator.items = items
-            coordinator.presentation = presentation
-            coordinator.layout?.mode = mode
-            coordinator.reloadPreservingEdits()
-            if tabChanged || modeChanged { grid.scroll(.zero) }
-        }
+        coordinator.nextPresentation = Coordinator.Presentation(mode: mode, showExtensions: showExtensions, cutURLs: cutURLs, localeIdentifier: locale.identifier)
+        coordinator.refresh(reload: tabChanged, scrollToTop: tabChanged)
 
-        let paths = Set(items.indices.filter { selection.contains(items[$0].url) }.map { IndexPath(item: $0, section: 0) })
-        // Changing the selection mid-click makes the collection view's mouse session undo the click.
-        if grid.selectionIndexPaths != paths, NSEvent.pressedMouseButtons == 0 {
-            coordinator.syncing {
-                grid.selectionIndexPaths = paths
-                if let first = paths.min() { grid.scrollToItems(at: [first], scrollPosition: .nearestHorizontalEdge) }
-            }
-        }
-
-        if coordinator.focusToken != focusToken || tabChanged {
-            coordinator.focusToken = focusToken
+        if tabChanged ? takesFocus : coordinator.focusToken != focusToken {
             DispatchQueue.main.async { grid.window?.makeFirstResponder(grid) }
         }
+        coordinator.focusToken = focusToken
 
-        if let request = renameRequest, request.id != coordinator.handledRename,
-           let index = items.firstIndex(where: { $0.url == request.url }) {
+        if let request = renameRequest, request.id != coordinator.handledRename, items.contains(where: { $0.url == request.url }) {
             coordinator.handledRename = request.id
-            DispatchQueue.main.async { coordinator.beginEditing(at: index) }
+            DispatchQueue.main.async {
+                guard let index = coordinator.items.firstIndex(where: { $0.url == request.url }) else { return }
+                coordinator.beginEditing(at: index)
+            }
         }
     }
 
@@ -103,6 +91,7 @@ struct FileGridView: NSViewRepresentable {
         weak var layout: FileGridLayout?
         var items: [FileItem] = []
         var presentation = Presentation()
+        var nextPresentation = Presentation()
         var tabID: UUID?
         var focusToken = -1
         var handledRename: UUID?
@@ -116,7 +105,7 @@ struct FileGridView: NSViewRepresentable {
             super.init()
             renamer.onFinish = { [weak self] in
                 guard let self, let grid = self.grid else { return }
-                self.reloadKeepingSelection()
+                self.refresh(reload: true)
                 grid.window?.makeFirstResponder(grid)
             }
         }
@@ -127,18 +116,35 @@ struct FileGridView: NSViewRepresentable {
             isSyncing = false
         }
 
-        func reloadPreservingEdits() {
-            guard !renamer.isEditing else { return }
-            reloadKeepingSelection()
+        /// Shows the parent's items and selection. The grid keeps its items while a name is edited, so `items` must
+        /// keep matching them; this runs again once the edit ends.
+        func refresh(reload: Bool, scrollToTop: Bool = false) {
+            guard !renamer.isEditing, let grid, let parent else { return }
+            if reload || items != parent.items || presentation != nextPresentation {
+                let modeChanged = presentation.mode != nextPresentation.mode
+                items = parent.items
+                presentation = nextPresentation
+                layout?.mode = presentation.mode
+                reloadKeepingSelection()
+                if scrollToTop || modeChanged { grid.scroll(.zero) }
+            }
+            let paths = Set(parent.tab.rows(of: parent.selection, in: items).map { IndexPath(item: $0, section: 0) })
+            // Changing the selection mid-click makes the collection view's mouse session undo the click.
+            if grid.selectionIndexPaths != paths, NSEvent.pressedMouseButtons == 0 {
+                syncing {
+                    grid.selectionIndexPaths = paths
+                    if let first = paths.min() { grid.scrollToItems(at: [first], scrollPosition: [.nearestHorizontalEdge, .nearestVerticalEdge]) }
+                }
+            }
         }
 
         /// `reloadData` drops the collection view's selection; put the tab's selection back.
         private func reloadKeepingSelection() {
             guard let grid else { return }
-            let selected = tab?.selection ?? []
+            let selected = tab.map { $0.rows(of: $0.selection, in: items) } ?? []
             syncing {
                 grid.reloadData()
-                grid.selectionIndexPaths = Set(items.indices.filter { selected.contains(items[$0].url) }.map { IndexPath(item: $0, section: 0) })
+                grid.selectionIndexPaths = Set(selected.map { IndexPath(item: $0, section: 0) })
             }
         }
 
@@ -165,10 +171,14 @@ struct FileGridView: NSViewRepresentable {
                 showExtensions: presentation.showExtensions,
                 dimmed: presentation.cutURLs.contains(item.url) && FileClipboard.shared.isCut(item.url)
             )
-            gridItem.cell.iconView.image = Thumbnails.shared.cached(for: item, size: mode.iconSize) ?? FileIcons.icon(for: item)
-            if mode.showsThumbnails {
-                let scale = collectionView.window?.backingScaleFactor ?? 2
-                Task { [weak gridItem] in
+            let scale = collectionView.window?.backingScaleFactor ?? 2
+            if mode.showsThumbnails, let visible = collectionView.enclosingScrollView?.contentSize {
+                Thumbnails.shared.makeRoom(for: visible, scale: scale)
+            }
+            let thumbnail = mode.showsThumbnails ? Thumbnails.shared.cached(for: item, size: mode.iconSize, scale: scale) : nil
+            gridItem.cell.iconView.image = thumbnail ?? FileIcons.icon(for: item)
+            if mode.showsThumbnails, thumbnail == nil {
+                gridItem.thumbnailTask = Task { [weak gridItem] in
                     guard let image = await Thumbnails.shared.load(for: item, size: mode.iconSize, scale: scale),
                           let gridItem, gridItem.representedURL == item.url else { return }
                     gridItem.cell.iconView.image = image
@@ -225,7 +235,7 @@ struct FileGridView: NSViewRepresentable {
         func beginEditing(at index: Int) {
             guard let grid, let tab, index < items.count else { return }
             let indexPath = IndexPath(item: index, section: 0)
-            grid.scrollToItems(at: [indexPath], scrollPosition: .nearestHorizontalEdge)
+            grid.scrollToItems(at: [indexPath], scrollPosition: [.nearestHorizontalEdge, .nearestVerticalEdge])
             grid.layoutSubtreeIfNeeded()
             guard let gridItem = grid.item(at: indexPath) as? FileGridItem else { return }
             let cell = gridItem.cell

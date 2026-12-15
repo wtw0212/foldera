@@ -13,6 +13,14 @@ struct FileModelTests {
         #expect(virtual.normalizedFileURL == virtual)
     }
 
+    /// Ordinary paths skip `standardizedFileURL`; the result must not depend on that.
+    @Test(arguments: ["/", "/a", "/a/", "/a//b", "//a", "/a/./b", "/a/..", "/a/../b", "/a/.../b", "/...", "/.", "/a/.hidden", "/a/b.", "/a/..b",
+                      "/private/tmp/x", "/private/var/x", "/private", "/privateer/x", "/tmp/x", "/a/Café", "/a/Cafe\u{301}", "/a/文件 夾"])
+    func normalizationMatchesStandardizing(path: String) {
+        let url = URL(fileURLWithPath: path)
+        #expect(url.normalizedFileURL == URL(fileURLWithPath: url.standardizedFileURL.path, isDirectory: false))
+    }
+
     @Test func metadataSeparatesFoldersPackagesDotfilesAndRegularFiles() throws {
         let directory = try TestDirectory()
         let folder = FileItem(url: try directory.folder("notes.txt"))
@@ -61,10 +69,17 @@ struct FileModelTests {
 @MainActor
 struct DirectoryLoadingPerformanceTests {
     @Test func typeNamesComeFromContentTypesAndAreShared() {
-        #expect(TypeNames.name(of: .png) == UTType.png.localizedDescription)
-        #expect(TypeNames.name(of: nil) == "File")
-        let first = TypeNames.name(of: .pdf), cached = TypeNames.name(of: .pdf)
+        #expect(TypeNames.shared(.png).name == UTType.png.localizedDescription)
+        #expect(TypeNames.shared(nil).name == "File")
+        let first = TypeNames.shared(.pdf).name, cached = TypeNames.shared(.pdf).name
         #expect(first == UTType.pdf.localizedDescription && cached == first, "a repeated lookup returns the cached name")
+    }
+
+    /// The system makes a new type, with its name in every language, for each .docx file it is asked about.
+    @Test func filesOfTheSameTypeShareOneCopyOfIt() throws {
+        let directory = try TestDirectory()
+        let types = try ["a.docx", "b.docx"].map { try #require(FileItem(url: directory.file($0)).contentType) }
+        #expect(types[0].preferredFilenameExtension == "docx" && types[0] as AnyObject === types[1] as AnyObject)
     }
 
     @Test func largeFoldersLoadInParallelInTheSameOrder() async throws {
@@ -86,6 +101,17 @@ struct DirectoryLoadingPerformanceTests {
         #expect(try #require(loaded.first { $0.name == "Plain" }).kind == "Folder")
     }
 
+    @Test func foldersReadInSeveralBatchesLoadEveryItemOnce() async throws {
+        let directory = try TestDirectory()
+        var names = Set((0..<DirectoryLoader.batchSize * 2).map { "item\($0).txt" })
+        for name in names { try directory.file(name) }
+        #expect(try await DirectoryLoader.load(directory.url).map(\.name).sorted() == names.sorted(), "ends with a full batch")
+        names.insert("one more.txt")
+        try directory.file("one more.txt")
+        try directory.file("folder/not listed.txt")
+        #expect(try await DirectoryLoader.load(directory.url).map(\.name).sorted() == (names.union(["folder"])).sorted())
+    }
+
     @Test func thumbnailCacheCostsAreDecodedBytes() {
         let image = NSImage(size: NSSize(width: 100, height: 50))
         #expect(Thumbnails.cost(of: image) == 100 * 50 * 4)
@@ -94,7 +120,10 @@ struct DirectoryLoadingPerformanceTests {
         let retina = NSImage(size: NSSize(width: 100, height: 50))
         retina.addRepresentation(bitmap)
         #expect(Thumbnails.cost(of: retina) == 200 * 100 * 4)
-        #expect(Thumbnails.memoryLimit == 64 * 1024 * 1024)
+        #expect(Thumbnails.memoryLimit == 16 * 1024 * 1024)
+        #expect(Thumbnails.room(for: CGSize(width: 300, height: 200), scale: 2) == Thumbnails.memoryLimit)
+        #expect(Thumbnails.room(for: CGSize(width: 1000, height: 500), scale: 2) == 2000 * 1000 * 4 * 3)
+        #expect(Thumbnails.room(for: CGSize(width: 2560, height: 1440), scale: 2) == 64 * 1024 * 1024, "never more than this")
     }
 
     @Test func wideColorThumbnailsAreCachedAtEightBitsPerChannel() throws {

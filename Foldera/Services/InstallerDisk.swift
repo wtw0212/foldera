@@ -17,14 +17,20 @@ nonisolated enum InstallerDisk {
         let fm = FileManager.default
         let installed = app.resolvingSymlinksInPath().standardizedFileURL
         let roots = applications ?? fm.urls(for: .applicationDirectory, in: [.localDomainMask, .userDomainMask])
+        let keys: [URLResourceKey] = [.volumeIsReadOnlyKey, .volumeIsEjectableKey, .volumeLocalizedNameKey]
+        func couldBeInstaller(_ volume: URL) -> Bool {
+            let values = try? volume.resourceValues(forKeys: Set(keys))
+            return values?.volumeIsReadOnly == true && values?.volumeIsEjectable == true && values?.volumeLocalizedName?.hasPrefix("Foldera ") == true
+        }
+        // Runs at every launch, nearly always with no such disk: find out before hashing the app and starting hdiutil.
+        guard images != nil || fm.mountedVolumeURLs(includingResourceValuesForKeys: keys)?.contains(where: couldBeInstaller) == true else { return [] }
         guard roots.contains(where: { $0.resolvingSymlinksInPath().standardizedFileURL == installed.deletingLastPathComponent() }),
               let release = receipt(for: installed) else { return [] }
         let appVolume = try? installed.resourceValues(forKeys: [.volumeURLKey]).volume?.resolvingSymlinksInPath()
         let candidates = Set((images ?? readOnlyImages()).map { $0.resolvingSymlinksInPath().standardizedFileURL }).filter { volume in
             guard volume != appVolume,
-                  let values = try? volume.resourceValues(forKeys: [.volumeIsReadOnlyKey, .volumeIsEjectableKey, .volumeLocalizedNameKey]),
-                  values.volumeIsReadOnly == true, values.volumeIsEjectable == true,
-                  values.volumeLocalizedName == "Foldera \(release.version)",
+                  couldBeInstaller(volume),
+                  (try? volume.resourceValues(forKeys: [.volumeLocalizedNameKey]))?.volumeLocalizedName == "Foldera \(release.version)",
                   let names = try? fm.contentsOfDirectory(atPath: volume.path),
                   Set(names).isSubset(of: ["Foldera.app", "Applications", ".foldera-installer.plist", ".DS_Store", ".fseventsd", ".Trashes", ".Spotlight-V100", ".TemporaryItems"]),
                   (try? fm.destinationOfSymbolicLink(atPath: volume.appendingPathComponent("Applications").path)) == "/Applications",

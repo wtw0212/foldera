@@ -411,6 +411,32 @@ struct ArchivesTests {
         }
     }
 
+    private func parseListing(_ output: String) -> [ArchiveEntry] {
+        var listing = Archives.ListingReader()
+        for line in output.components(separatedBy: "\n") { _ = listing.read(line) }
+        listing.finishItem()
+        return listing.entries
+    }
+
+    @Test func listingLeavesErrorsForTheMessage() {
+        var listing = Archives.ListingReader()
+        let lines = ["ERROR: /a/Path = b.7z : Cannot open encrypted archive. Wrong password?", "", "Path = a", "Comment = one", "two", "", "Warnings: 1"]
+        #expect(lines.map { listing.read($0) } == [false, true, true, true, true, true, false])
+        #expect(listing.entries.map(\.path) == ["a"])
+    }
+
+    @Test func listedDatesKeepTheirFractionInLocalTime() throws {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        for (text, fraction) in [("2026-10-05 18:21:56.9865070", 0.986507), ("2020-07-01 12:00:00.5", 0.5), ("1980-01-01 00:00:00", 0)] {
+            let expected = try #require(formatter.date(from: String(text.prefix(19)))).addingTimeInterval(fraction)
+            let listed = try #require(parseListing("Path = a\nModified = \(text)\n").first?.modified)
+            #expect(abs(listed.timeIntervalSince(expected)) < 0.000_01, "\(text)")
+        }
+        for text in ["garbage", "", "2026-10"] { #expect(parseListing("Path = a\nModified = \(text)\n").first?.modified == nil) }
+    }
+
     @Test func listingReadsEntriesAndImpliedFolders() throws {
         let output = """
         Path = docs/a b.txt
@@ -429,7 +455,7 @@ struct ArchivesTests {
         Path = top
         Attributes = D drwxr-xr-x
         """
-        let entries = Archives.parseListing(output)
+        let entries = parseListing(output)
         #expect(entries.map(\.path) == ["docs/a b.txt", "docs/link", "top"])
         #expect(entries[0].size == 12 && entries[0].modified != nil && !entries[0].isDirectory)
         #expect(entries[1].isSymlink && entries[2].isDirectory && entries[2].size == nil)
@@ -469,6 +495,38 @@ struct ArchivesTests {
         try ArchiveDirectory.extract([ArchiveLocation(archive: archive, path: "docs/sub")], from: archive, into: out, catalog: catalog)
         #expect(try String(contentsOf: out.appendingPathComponent("docs/sub/a.txt"), encoding: .utf8) == "a")
         #expect(Archives.isBrowsable(archive) && !Archives.isBrowsable(root.appendingPathComponent("x.tar.gz")))
+    }
+
+    @Test func listingsAreFreedOnceNothingShowsThem() async throws {
+        let directory = try TestDirectory()
+        let archive = directory.path("a.zip"), catalog = ArchiveCatalog(keepTime: 0.2)
+        try Archives.compress([directory.file("a.txt")], to: archive)
+        let names = try Set(catalog.children(of: ArchiveLocation(archive: archive)).map(\.name))
+        #expect(catalog.entry("a.txt", in: archive) != nil, "kept for a moment after its last use")
+        var held = catalog.listing(of: archive)
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(held != nil && catalog.entry("a.txt", in: archive) != nil, "kept while a tab holds it")
+        held = nil
+        #expect(catalog.entry("a.txt", in: archive) == nil)
+        #expect(try Set(catalog.children(of: ArchiveLocation(archive: archive)).map(\.name)) == names, "and read again when needed")
+        try await eventually { catalog.listing(of: archive) == nil }
+    }
+
+    /// The disk usually ignores case; an archive made on Linux can hold both names.
+    @Test func namesDifferingOnlyInCaseAreBothExtracted() throws {
+        let directory = try TestDirectory()
+        try directory.file("a.txt", contents: "lower"); try directory.file("b.txt", contents: "upper")
+        let archive = directory.path("both.zip")
+        try Archives.compress([directory.path("a.txt"), directory.path("b.txt")], to: archive)
+        let rename = Process()
+        rename.executableURL = try #require(Archives.sevenZip)
+        rename.arguments = ["rn", "-bso0", "-bsp0", archive.path, "b.txt", "A.txt"]
+        try rename.run()
+        rename.waitUntilExit()
+        #expect(Set(try Archives.list(archive).map(\.path)) == ["a.txt", "A.txt"])
+        let folder = try Archives.extractToFolder(archive)
+        let contents = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).map { try String(contentsOf: $0, encoding: .utf8) }
+        #expect(Set(contents) == ["lower", "upper"])
     }
 
     @Test func brokenArchiveReportsErrorAndLeavesNoFolder() throws {
