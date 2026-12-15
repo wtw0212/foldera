@@ -68,7 +68,7 @@ struct MenuTests {
         try invoke(bar.moreMenu(), L10n.text("Select none"))
         #expect(tab.selection.isEmpty)
         try invoke(bar.moreMenu(), L10n.text("Copy path"))
-        #expect(NSPasteboard.general.string(forType: .string) == directory.url.path)
+        #expect(FileClipboard.shared.pasteboard.string(forType: .string) == directory.url.path)
     }
 
     @Test func folderContextMenuOffersNavigationPinningAndRename() async throws {
@@ -89,7 +89,7 @@ struct MenuTests {
         try invoke(ContextMenus.itemMenu(tab: tab, quickAccess: quickAccess) { _ in }, L10n.text("Unpin from Quick access"))
         #expect(!quickAccess.isPinned(folder))
         try invoke(menu, L10n.text("Copy as path"))
-        #expect(NSPasteboard.general.string(forType: .string) == folder.path)
+        #expect(FileClipboard.shared.pasteboard.string(forType: .string) == folder.path)
         try invoke(menu, L10n.text("Open"))
         #expect(tab.url == folder)
     }

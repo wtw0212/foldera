@@ -22,6 +22,7 @@ class TestRunnerTests(unittest.TestCase):
         self.tools.mkdir()
         for name in ("test.sh", "ci-report.py"):
             shutil.copy2(SCRIPTS / name, self.root / "scripts" / name)
+        (self.root / "scripts/check-source.py").touch()
         self.tool("xcodegen", "pass")
         self.tool("xcodebuild", """
 from pathlib import Path
@@ -51,8 +52,8 @@ else:
         path.write_text(f"#!{sys.executable}\nimport os, sys\n" + source + "\n")
         path.chmod(0o755)
 
-    def run_suite(self, suite="unit"):
-        return subprocess.run(["/bin/bash", str(self.root / "scripts/test.sh"), suite],
+    def run_suite(self, suite="unit", *filters):
+        return subprocess.run(["/bin/bash", str(self.root / "scripts/test.sh"), suite, *filters],
             env=self.env, capture_output=True, text=True, timeout=15)
 
     def test_success_keeps_log_result_bundle_and_coverage(self):
@@ -76,6 +77,16 @@ else:
         coverage = json.loads(self.env["FAKE_COVERAGE"])
         coverage["targets"][0]["files"][0].update(coveredLines=80, lineCoverage=.8)
         self.env["FAKE_COVERAGE"] = json.dumps(coverage)
+        self.assertEqual(self.run_suite().returncode, 1)
+
+    def test_focused_run_is_not_held_to_the_coverage_gate(self):
+        coverage = json.loads(self.env["FAKE_COVERAGE"])
+        coverage["targets"][0]["files"][0].update(coveredLines=1, lineCoverage=.01)
+        self.env["FAKE_COVERAGE"] = json.dumps(coverage)
+        self.assertEqual(self.run_suite("unit", "-only-testing:FolderaTests/ArchivesTests").returncode, 0)
+
+    def test_source_rule_violation_stops_the_run(self):
+        (self.root / "scripts/check-source.py").write_text("raise SystemExit(1)")
         self.assertEqual(self.run_suite().returncode, 1)
 
     def test_missing_result_report_fails_closed(self):

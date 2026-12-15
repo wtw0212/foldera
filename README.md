@@ -156,8 +156,6 @@ Settings ▸ General ▸ Language switches between **Follow System**, **English*
 
 ![Foldera in Traditional Chinese](docs/images/traditional-chinese.png)
 
-Translations live in `Foldera/Resources/<language>.lproj` (`Localizable.strings`, `Localizable.stringsdict` for plurals, and `InfoPlist.strings` for privacy prompts). To add a language, copy those files and translate them, add a case to `AppLanguage` and a region to `project.yml`, then regenerate the project.
-
 ## Build from source
 
 Requires Xcode 26+ and [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`).
@@ -167,72 +165,22 @@ xcodegen generate
 open Foldera.xcodeproj
 ```
 
-Or from the command line:
-
-```bash
-xcodebuild -project Foldera.xcodeproj -scheme Foldera -derivedDataPath build.noindex/debug build
-open build.noindex/debug/Build/Products/Debug/Foldera.app
-```
-
-`Foldera.xcodeproj` is generated from `project.yml`: edit `project.yml`, not the project file.
-
 ### Signing
 
-Put your Apple development team in `Config/Local.xcconfig` (not committed):
+Put your Apple development team in `Config/Local.xcconfig`, as `Config/Signing.xcconfig` describes. To share the disk image with other people, see the options at the top of `scripts/make-dmg.sh`.
 
-```
-DEVELOPMENT_TEAM = ABCDE12345
-```
-
-A stable signature matters: macOS ties folder permissions and Full Disk Access to it, so with ad-hoc signing every rebuild looks like a new app and asks for access again.
-
-To share the disk image with other people, set `SIGN_IDENTITY` to a Developer ID certificate and `NOTARY_PROFILE` to a notarytool profile before running `make-dmg.sh` (see the script's header).
-
-### Tests and CI
+### Tests
 
 ```bash
-bash scripts/test.sh unit  # Swift Testing: unit and real-filesystem integration tests, with coverage
-bash scripts/test.sh ui    # XCTest: native UI smoke tests (needs a logged-in macOS desktop)
-python3 -m unittest discover -s scripts/tests -v  # CI runner, coverage gate and packaging tests
+bash scripts/test.sh unit  # add -only-testing:FolderaTests/<Suite> to run one suite
+bash scripts/test.sh ui    # takes over the mouse and keyboard
+python3 -m unittest discover -s scripts/tests
 ```
-
-Both macOS commands generate the project and sign ad hoc, so no Apple Developer account is needed. The `Testing` configuration gives the app its own bundle identifier and preferences. Tests use disposable folders, named pasteboards and isolated UserDefaults; the volume tests mount disposable APFS/FAT disk images, so run them on a Mac with `hdiutil`, not in a restricted sandbox.
-
-Each run keeps its log, `.xcresult`, summary and (for unit tests) `xccov` JSON in `build.noindex/test-results/<unit|ui>/run.*`; open the result bundle in Xcode to inspect failures, coverage and UI screenshots. Extra filters pass through, for example `bash scripts/test.sh unit -only-testing:FolderaTests/BrowserTabTests`; focused runs can fall below the coverage gate.
-
-CI runs on every pull request, push to `main` and manual run. It checks workflows with actionlint, shell scripts with ShellCheck and the Python tooling, then runs the unit and UI tests on Apple Silicon with macOS 26. Every test must pass without skips, and line coverage across the **whole app** (Model, Services, Views, Theme and App; no files excluded) must be above 80%. The **CI passed** check fails if any required job fails, is cancelled or is skipped, and can be required in branch protection. Results are kept for 14 days.
-
-The UI tests cover address and history navigation, recursive search, tab shortcuts, creating folders with undo, Traditional Chinese and connecting to SFTP, against a throwaway key-only OpenSSH server on 127.0.0.1 that the tests start themselves. Appearance, real cloud-provider accounts and macOS permission prompts still need checking by hand.
-
-### Project layout
-
-| Path | Contents |
-|---|---|
-| `Foldera/App` | App entry point and menu bar commands |
-| `Foldera/Model` | Window and tab state, navigation history, settings, sidebar locations |
-| `Foldera/Services` | File operations, transfers, archives, clipboard, FSEvents directory watcher |
-| `Foldera/Network` | Network page, SFTP client, server editing |
-| `Foldera/Views` | Tab strip, address bar, command bar, navigation pane, sheets |
-| `Foldera/Views/FileList` | List and icon views, context menus |
-| `Foldera/Theme` | Windows 11 colors and icons |
-| `ThirdParty` | Bundled 7-Zip, vendored swift-nio-ssh, icon license |
-
-### App icon
-
-The icon is drawn in code by `scripts/make-icon.swift`:
-
-```bash
-swift scripts/make-icon.swift /tmp/icon-1024.png
-```
-
-Then resize it into `Foldera/Resources/Assets.xcassets/AppIcon.appiconset` (16–1024 px, for example with `sips -z`).
 
 ## Credits
 
 Interface icons are [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) by Microsoft, under the MIT License (see `ThirdParty/FluentUI-System-Icons-LICENSE.txt`).
 
-Archive extraction and 7z creation use [7-Zip](https://www.7-zip.org/) by Igor Pavlov (unmodified `7zz` 26.03), under the GNU LGPL 2.1 with the unRAR restriction plus BSD parts (see `ThirdParty/7-Zip/7-Zip-License.txt`, also inside the app).
+Archive extraction and 7z creation use [7-Zip](https://www.7-zip.org/) by Igor Pavlov (unmodified `7zz`), under the GNU LGPL 2.1 with the unRAR restriction plus BSD parts (see `ThirdParty/7-Zip/7-Zip-License.txt`, also inside the app).
 
-Updates use [Sparkle](https://sparkle-project.org) 2.10.0 (MIT).
-
-SFTP uses [Citadel](https://github.com/orlandos-nl/Citadel) 0.12.0 (MIT), pinned because 0.12.1 replaced its SSH dependency with an unvetted fork. Its SSH layer, [swift-nio-ssh](https://github.com/Joannis/swift-nio-ssh) 0.3.5 (Apache 2.0), is vendored in `ThirdParty/swift-nio-ssh` with a small patch so RSA keys sign in with SHA-2 as RFC 8332 specifies (see `PATCHES.md` there).
+Updates use [Sparkle](https://sparkle-project.org) (MIT). SFTP uses [Citadel](https://github.com/orlandos-nl/Citadel) (MIT) and a patched [swift-nio-ssh](https://github.com/Joannis/swift-nio-ssh) (Apache 2.0, see `ThirdParty/swift-nio-ssh/PATCHES.md`).

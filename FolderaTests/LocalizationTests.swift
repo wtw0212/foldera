@@ -10,7 +10,7 @@ struct LocalizationTests {
         #expect(AppLanguage.resolve(["en-GB"]) == "en")
         #expect(AppLanguage.resolve(["fr-FR"]) == "en")
         var englishKeys: Set<String> = []
-        for language in [AppLanguage.english, .traditionalChinese] {
+        for language in AppLanguage.allCases where language != .system {
             let path = try #require(Bundle.main.path(forResource: language.rawValue, ofType: "lproj"))
             for table in ["Localizable.strings", "Localizable.stringsdict", "InfoPlist.strings"] {
                 let data = try Data(contentsOf: URL(fileURLWithPath: path).appendingPathComponent(table))

@@ -1,6 +1,7 @@
 #!/usr/bin/env swift
 // Renders Foldera's app icon (a 1024×1024 PNG) with Core Graphics.
 // Usage: swift scripts/make-icon.swift <output.png>
+// Then resize it into Foldera/Resources/Assets.xcassets/AppIcon.appiconset (16 to 1024 px, for example with `sips -z`).
 //
 // Design: macOS squircle in Foldera blue, holding a Windows-style yellow folder whose
 // front panel carries a row of tabs — a folder you browse in tabs.
