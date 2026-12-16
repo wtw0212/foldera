@@ -6,17 +6,23 @@ import Testing
 @Suite(.serialized)
 @MainActor
 struct RemoteBrowsingTests {
-    private func remoteTab(_ endpoint: RemoteEndpoint, _ directory: TestDirectory, preferences: TestPreferences) async throws -> BrowserTab {
-        let tab = BrowserTab(url: endpoint.url(path: directory.url.path), settings: AppSettings(defaults: preferences.defaults))
-        try await eventually { !tab.isLoading }
-        return tab
+    /// A server whose files are those of `directory`.
+    private let endpoint = uniqueEndpoint(), server: FakeRemoteFileSystem, directory: TestDirectory
+    private let preferences: TestPreferences, errors = ErrorCollector()
+
+    init() throws {
+        server = installFakeServer(endpoint)
+        directory = try TestDirectory()
+        preferences = try TestPreferences()
+    }
+
+    private func remoteTab() async throws -> BrowserTab {
+        try await loadedTab(endpoint.url(path: directory.url.path), settings: AppSettings(defaults: preferences.defaults))
     }
 
     @Test func tabsListNameAndNavigateServerFolders() async throws {
-        let endpoint = uniqueEndpoint(), directory = try TestDirectory(), preferences = try TestPreferences()
-        let server = installFakeServer(endpoint)
         try directory.folder("Docs"); try directory.file("notes.txt"); try directory.file(".hidden")
-        let tab = try await remoteTab(endpoint, directory, preferences: preferences)
+        let tab = try await remoteTab()
         #expect(tab.isRemote && !tab.isPage && tab.loadError == nil && server.operations.contains("list"))
         #expect(tab.visibleItems.map(\.name) == ["Docs", "notes.txt"])
         #expect(tab.title == directory.url.lastPathComponent)
@@ -37,10 +43,8 @@ struct RemoteBrowsingTests {
     }
 
     @Test func refreshedRemoteSearchAddsAndRemovesMatches() async throws {
-        let endpoint = uniqueEndpoint(), directory = try TestDirectory(), preferences = try TestPreferences()
-        installFakeServer(endpoint)
         try directory.file("report-old.txt")
-        let tab = try await remoteTab(endpoint, directory, preferences: preferences)
+        let tab = try await remoteTab()
         tab.searchText = "report"
         #expect(tab.visibleItems.map(\.name) == ["report-old.txt"])
 
@@ -54,10 +58,8 @@ struct RemoteBrowsingTests {
 
     @Test(arguments: [false, true])
     func renameDuringRemoteSearchKeepsOnlyMatchingSelection(filtersOnly: Bool) async throws {
-        let endpoint = uniqueEndpoint(), directory = try TestDirectory(), preferences = try TestPreferences()
-        installFakeServer(endpoint)
         let original = try directory.file("report.txt")
-        let tab = try await remoteTab(endpoint, directory, preferences: preferences)
+        let tab = try await remoteTab()
         if filtersOnly { tab.searchFilters.kind = .documents } else { tab.searchText = "report" }
         tab.selection = [endpoint.url(path: original.path)]
         tab.commitRename(of: endpoint.url(path: original.path), to: "report-renamed.txt")
@@ -72,10 +74,10 @@ struct RemoteBrowsingTests {
 
     /// Going elsewhere ends a rename, which then belongs to the server the tab has left.
     @Test func aRenameFinishedAfterLeavingGoesToItsOwnServer() async throws {
-        let endpoint = uniqueEndpoint(), other = uniqueEndpoint(), directory = try TestDirectory(), preferences = try TestPreferences()
-        let server = installFakeServer(endpoint), otherServer = installFakeServer(other)
+        let other = uniqueEndpoint()
+        let otherServer = installFakeServer(other)
         let file = try directory.file("a.txt"), kept = try directory.file("folder/kept.txt")
-        let tab = try await remoteTab(endpoint, directory, preferences: preferences)
+        let tab = try await remoteTab()
         tab.navigate(to: other.url(path: directory.path("folder").path), selecting: [other.url(path: kept.path)])
         tab.commitRename(of: endpoint.url(path: file.path), to: "b.txt")
         try await eventually { FileOperations.exists(directory.path("b.txt")) && !tab.isLoading }
@@ -84,11 +86,9 @@ struct RemoteBrowsingTests {
     }
 
     @Test func remoteSearchFiltersAndHiddenSelectionsUseTheCurrentListing() async throws {
-        let endpoint = uniqueEndpoint(), directory = try TestDirectory(), preferences = try TestPreferences()
-        installFakeServer(endpoint)
         try directory.file("note.txt")
         let image = try directory.file("photo.png"), hidden = try directory.file(".private.png")
-        let tab = try await remoteTab(endpoint, directory, preferences: preferences)
+        let tab = try await remoteTab()
         tab.searchFilters.kind = .images
         #expect(tab.visibleItems.map(\.name) == [image.lastPathComponent])
         #expect(!tab.canSearchRecursively && tab.searchScope == .folder && !tab.searchReachedLimit)
@@ -102,8 +102,6 @@ struct RemoteBrowsingTests {
     }
 
     @Test func remoteSearchBeforeLoadingUsesTheNewListing() async throws {
-        let endpoint = uniqueEndpoint(), directory = try TestDirectory(), preferences = try TestPreferences()
-        installFakeServer(endpoint)
         try directory.file("report.txt")
         let tab = BrowserTab(url: endpoint.url(path: directory.url.path), settings: AppSettings(defaults: preferences.defaults))
         tab.searchText = "report"
@@ -112,10 +110,7 @@ struct RemoteBrowsingTests {
     }
 
     @Test func missingFoldersAndCancelledSignInsShowErrors() async throws {
-        let endpoint = uniqueEndpoint(), directory = try TestDirectory(), preferences = try TestPreferences()
-        installFakeServer(endpoint)
-        let tab = BrowserTab(url: endpoint.url(path: directory.path("gone").path), settings: AppSettings(defaults: preferences.defaults))
-        try await eventually { !tab.isLoading }
+        let tab = try await loadedTab(endpoint.url(path: directory.path("gone").path), settings: AppSettings(defaults: preferences.defaults))
         #expect(tab.loadError == RemoteError.notFound("gone").localizedDescription)
         let unnamed = BrowserTab(url: try #require(URL(string: "sftp://host-only/x")), settings: AppSettings(defaults: preferences.defaults))
         try await eventually { !unnamed.isLoading }
@@ -129,11 +124,8 @@ struct RemoteBrowsingTests {
     }
 
     @Test func folderCommandsChangeTheServer() async throws {
-        let endpoint = uniqueEndpoint(), directory = try TestDirectory(), preferences = try TestPreferences()
-        let errors = ErrorCollector()
-        installFakeServer(endpoint)
         try directory.file("a.txt")
-        let tab = try await remoteTab(endpoint, directory, preferences: preferences)
+        let tab = try await remoteTab()
 
         tab.newFolder()
         try await eventually { tab.renameRequest?.url == endpoint.url(path: directory.path("New folder").path) }
@@ -191,9 +183,7 @@ struct RemoteBrowsingTests {
     }
 
     @Test func openingAServerFileEditsATemporaryCopy() async throws {
-        let endpoint = uniqueEndpoint(), directory = try TestDirectory(), cache = try TestDirectory()
-        let errors = ErrorCollector()
-        let server = installFakeServer(endpoint)
+        let cache = try TestDirectory()
         let remote = try directory.file("page.html", contents: "v1")
         var opened: [URL] = []
         let editing = RemoteEditing(folder: cache.url, openFile: { opened.append($0) }, retryDelay: 0)
@@ -203,8 +193,7 @@ struct RemoteBrowsingTests {
         await editing.uploadChanges()
         #expect(!server.operations.contains("upload"), "unchanged copies aren't uploaded")
 
-        try "v2".write(to: local, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(5)], ofItemAtPath: local.path)
+        try saveEdit("v2", to: local)
         await editing.uploadChanges()
         #expect(try String(contentsOf: remote, encoding: .utf8) == "v2")
 
@@ -246,8 +235,6 @@ struct RemoteBrowsingTests {
     }
 
     @Test func serverMenusListSitesAndSubfolders() async throws {
-        let endpoint = uniqueEndpoint(), directory = try TestDirectory(), preferences = try TestPreferences()
-        installFakeServer(endpoint)
         try directory.folder("One"); try directory.folder(".two"); try directory.file("file.txt")
         let model = ExplorerWindowModel(url: endpoint.url(path: directory.path("One").path), settings: AppSettings(defaults: preferences.defaults))
         let menu = await SubfolderMenu.make(forServerLocation: endpoint.url(path: directory.url.path), model: model, tab: model.activeTab)

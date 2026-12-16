@@ -52,6 +52,14 @@ func eventually(timeout: Duration = .seconds(5), _ condition: @MainActor () -> B
     try #require(condition())
 }
 
+/// A tab that has finished reading its folder.
+@MainActor
+func loadedTab(_ url: URL, settings: AppSettings = .shared) async throws -> BrowserTab {
+    let tab = BrowserTab(url: url, settings: settings)
+    try await eventually { !tab.isLoading }
+    return tab
+}
+
 extension Archives {
     /// Compresses into `archive`, or beside it under a free name.
     @discardableResult

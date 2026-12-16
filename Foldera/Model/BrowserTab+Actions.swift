@@ -322,17 +322,11 @@ extension BrowserTab {
     /// Asks for an archive's password; `action` names the button. Nil when cancelled.
     static func askPassword(for archive: URL, wasWrong: Bool, action: String) -> String? {
         if let passwordPrompt { return passwordPrompt(archive, wasWrong) }
-        let alert = NSAlert()
-        alert.messageText = L10n.format("Enter the password for “%@”", archive.lastPathComponent)
-        alert.informativeText = wasWrong ? L10n.text("The password is incorrect. Try again.") : L10n.text("This archive is protected with a password.")
-        alert.alertStyle = wasWrong ? .warning : .informational
-        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
-        alert.accessoryView = field
-        alert.addButton(withTitle: action)
-        alert.addButton(withTitle: L10n.text("Cancel"))
-        alert.window.initialFirstResponder = field
-        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
-        return field.stringValue
+        return NSAlert.askPassword(
+            L10n.format("Enter the password for “%@”", archive.lastPathComponent),
+            detail: wasWrong ? L10n.text("The password is incorrect. Try again.") : L10n.text("This archive is protected with a password."),
+            isRetry: wasWrong, action: action
+        )
     }
 
     func copyPathOfSelection() {
@@ -380,17 +374,12 @@ extension BrowserTab {
     private func showSummary() {
         let location = url.archiveLocation?.displayPath ?? url.remoteEndpoint.map { "\($0.displayName):\(url.remotePath)" } ?? url.absoluteString
         let items = selectedItems
-        let alert = NSAlert()
-        if items.isEmpty {
-            alert.messageText = title
-            alert.informativeText = L10n.format("Location: %@", location)
-        } else if items.count == 1 {
-            alert.messageText = items[0].name
-            alert.informativeText = Self.details(of: items[0], location: location)
-        } else {
-            alert.messageText = L10n.format("items.selected", items.count)
-            let bytes = items.compactMap(\.size).reduce(0, +)
-            alert.informativeText = L10n.format("Size: %@", ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
+        let size = items.compactMap(\.size).reduce(0, +)
+        let alert = switch items.count {
+        case 0: NSAlert(title, detail: L10n.format("Location: %@", location))
+        case 1: NSAlert(items[0].name, detail: Self.details(of: items[0], location: location))
+        default: NSAlert(L10n.format("items.selected", items.count),
+                         detail: L10n.format("Size: %@", ByteCountFormatter.string(fromByteCount: size, countStyle: .file)))
         }
         alert.runModal()
     }

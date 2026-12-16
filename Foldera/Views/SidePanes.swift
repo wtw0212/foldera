@@ -43,18 +43,14 @@ struct DetailsPane: View {
                     if !files.isEmpty {
                         property(L10n.text("Size"), FileFormat.totalSize(files.reduce(0) { $0 + ($1.size ?? 0) }))
                     }
-                } else if tab.isThisMac {
-                    header(icon: FileIcons.icon(forPath: tab.url), title: tab.title)
-                    property(L10n.text("Drives"), "\(VolumeMonitor.shared.volumes.count)")
-                } else if tab.isNetwork {
-                    header(icon: FileIcons.icon(forPath: tab.url), title: tab.title)
-                } else if tab.isRecent {
-                    header(icon: FileIcons.icon(forPath: tab.url), title: tab.title)
-                    property(L10n.text("Items"), "\(tab.visibleItems.count)")
                 } else {
                     header(icon: FileIcons.icon(forPath: tab.url), title: tab.title)
-                    property(L10n.text("Items"), "\(tab.visibleItems.count)")
-                    property(L10n.text("Location"), FileFormat.location(of: tab.url))
+                    if tab.isThisMac {
+                        property(L10n.text("Drives"), "\(VolumeMonitor.shared.volumes.count)")
+                    } else if !tab.isNetwork {
+                        property(L10n.text("Items"), "\(tab.visibleItems.count)")
+                        if !tab.isRecent { property(L10n.text("Location"), FileFormat.location(of: tab.url)) }
+                    }
                 }
             }
             .padding(16)

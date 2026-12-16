@@ -245,6 +245,29 @@ func installFakeServer(_ endpoint: RemoteEndpoint, home: String = NSHomeDirector
     return server
 }
 
+/// Holds up whoever waits until it's opened.
+actor TestGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        guard !isOpen else { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func open() {
+        isOpen = true
+        for waiter in waiters { waiter.resume() }
+        waiters.removeAll()
+    }
+}
+
+/// Saves an editing copy as an editor does: a new file, dated later than the one before.
+func saveEdit(_ contents: String, to copy: URL) throws {
+    try contents.write(to: copy, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(5)], ofItemAtPath: copy.path)
+}
+
 /// Collects errors instead of showing alerts.
 @MainActor
 final class ErrorCollector {

@@ -13,10 +13,7 @@ enum ContextMenus {
             menu.add(L10n.text("Open in new tab"), symbol: "plus.square.on.square") { openInNewTab(folder.url) }
         }
         if let file = single, !file.isNavigable, !tab.isRemote {
-            let openWith = NSMenuItem(title: L10n.text("Open with"), action: nil, keyEquivalent: "")
-            openWith.image = NSImage(systemSymbolName: "square.grid.2x2", accessibilityDescription: nil)
-            openWith.submenu = openWithMenu(for: file.url)
-            menu.addItem(openWith)
+            menu.add(L10n.text("Open with"), symbol: "square.grid.2x2", submenu: openWithMenu(for: file.url))
         }
         menu.addSeparator()
         menu.add(L10n.text("Cut"), symbol: "scissors") { tab.cutSelection() }
@@ -101,18 +98,7 @@ enum ContextMenus {
 
     static func backgroundMenu(tab: BrowserTab, quickAccess: QuickAccess = .shared, settings: AppSettings = .shared) -> NSMenu {
         let menu = NSMenu()
-
-        let sortItem = NSMenuItem(title: L10n.text("Sort by"), action: nil, keyEquivalent: "")
-        sortItem.image = NSImage(systemSymbolName: "arrow.up.arrow.down", accessibilityDescription: nil)
-        let sortMenu = NSMenu()
-        for field in SortField.allCases {
-            sortMenu.add(field.title, checked: tab.sort.field == field) { tab.sort.field = field }
-        }
-        sortMenu.addSeparator()
-        sortMenu.add(L10n.text("Ascending"), checked: tab.sort.ascending) { tab.sort.ascending = true }
-        sortMenu.add(L10n.text("Descending"), checked: !tab.sort.ascending) { tab.sort.ascending = false }
-        sortItem.submenu = sortMenu
-        menu.addItem(sortItem)
+        menu.add(L10n.text("Sort by"), symbol: "arrow.up.arrow.down", submenu: sortMenu(tab: tab))
         menu.add(L10n.text("Show hidden items"), symbol: "eye", checked: settings.showHiddenFiles) { settings.showHiddenFiles.toggle() }
         menu.add(L10n.text("Refresh"), symbol: "arrow.clockwise") { tab.reload() }
         if tab.isInsideArchive {
@@ -134,13 +120,10 @@ enum ContextMenus {
         menu.addSeparator()
         menu.add(L10n.text("Paste"), symbol: "doc.on.clipboard", enabled: tab.canPaste) { tab.paste() }
         menu.addSeparator()
-        let newItem = NSMenuItem(title: L10n.text("New"), action: nil, keyEquivalent: "")
-        newItem.image = NSImage(systemSymbolName: "plus.circle", accessibilityDescription: nil)
         let newMenu = NSMenu()
         newMenu.add(L10n.text("Folder"), symbol: "folder") { tab.newFolder() }
         newMenu.add(L10n.text("Text Document"), symbol: "doc.text") { tab.newTextDocument() }
-        newItem.submenu = newMenu
-        menu.addItem(newItem)
+        menu.add(L10n.text("New"), symbol: "plus.circle", submenu: newMenu)
         menu.addSeparator()
         if tab.isRemote {
             menu.add(L10n.text("Open in Terminal (SSH)"), symbol: "terminal") { tab.openInTerminal() }
@@ -154,6 +137,18 @@ enum ContextMenus {
             menu.add(L10n.text("Show in Finder"), symbol: "macwindow") { tab.showInFinder() }
         }
         menu.add(L10n.text("Properties"), symbol: "info.circle") { tab.showProperties() }
+        return menu
+    }
+
+    /// Sort by a column, up or down.
+    static func sortMenu(tab: BrowserTab) -> NSMenu {
+        let menu = NSMenu()
+        for field in SortField.allCases {
+            menu.add(field.title, checked: tab.sort.field == field) { tab.sort.field = field }
+        }
+        menu.addSeparator()
+        menu.add(L10n.text("Ascending"), checked: tab.sort.ascending) { tab.sort.ascending = true }
+        menu.add(L10n.text("Descending"), checked: !tab.sort.ascending) { tab.sort.ascending = false }
         return menu
     }
 

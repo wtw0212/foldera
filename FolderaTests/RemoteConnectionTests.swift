@@ -5,8 +5,25 @@ import Testing
 
 @MainActor
 struct RemoteConnectionsTests {
+    /// The server's files are those of `directory`.
+    private let endpoint = uniqueEndpoint(), server = FakeRemoteFileSystem()
+    private let directory: TestDirectory, local: TestDirectory
+    private let journal = SwapJournal(defaults: nil)
+    private var path: URL { directory.path("data.txt") }
+    private var backup: URL { directory.path(".data.old") }
+
+    init() throws {
+        directory = try TestDirectory()
+        local = try TestDirectory()
+    }
+
+    /// Leaves a replacement of `path` that stopped once the original had become `backup`. It isn't in the journal yet.
+    private func interruptedSwap(source: URL? = nil) throws -> PendingSwap {
+        try directory.file(".data.old", contents: "original")
+        return PendingSwap(endpoint: endpoint, path: path.path, backup: backup.path, staging: nil, source: source?.path)
+    }
+
     @Test func connectionsAreSharedReusedAndReconnected() async throws {
-        let endpoint = uniqueEndpoint()
         var made: [FakeRemoteFileSystem] = []
         let connections = RemoteConnections { _ in
             try await Task.sleep(for: .milliseconds(50))
@@ -61,7 +78,6 @@ struct RemoteConnectionsTests {
 
     /// Staging and backup items are deleted by name, so a name someone else's item already has is never used.
     @Test func hiddenNamesAlreadyInUseAreNeverTakenOrDeleted() async throws {
-        let endpoint = uniqueEndpoint(), directory = try TestDirectory(), local = try TestDirectory()
         let target = try directory.file("data.txt", contents: "original")
         let part = try directory.file(".foldera-TAKEN.part/payload", contents: "someone else's upload")
         let old = try directory.file(".foldera-TAKEN.old/payload", contents: "someone else's backup")
@@ -90,7 +106,6 @@ struct RemoteConnectionsTests {
     /// Another client wins the name just as mkdir reaches the server. Failure never grants cleanup rights.
     @Test(arguments: ["part", "old"])
     func racingReservationsNeverDeleteSomeoneElsesItems(suffix: String) async throws {
-        let endpoint = uniqueEndpoint(), directory = try TestDirectory(), local = try TestDirectory()
         let target = try directory.file("data.txt", contents: "original")
         let edit = try local.file("data.txt", contents: "edited")
         let occupied = directory.path(".foldera-TAKEN.\(suffix)")
@@ -113,10 +128,8 @@ struct RemoteConnectionsTests {
     }
 
     @Test func anUnacknowledgedReservationIsNeverClaimedOrCleanedUp() async throws {
-        let endpoint = uniqueEndpoint(), directory = try TestDirectory(), local = try TestDirectory()
         let target = try directory.file("data.txt", contents: "original")
         let edit = try local.file("data.txt", contents: "edited")
-        let server = FakeRemoteFileSystem()
         server.simulateConnectionDrop("makeDirectory", applied: true)
         let connections = RemoteConnections(connector: { _ in server.reconnect() }, journal: SwapJournal(defaults: nil))
         var tokens = ["LOST", "FRESH", "BACKUP"]
@@ -131,11 +144,9 @@ struct RemoteConnectionsTests {
     }
 
     @Test func privateSwapDirectoriesAreRecoveredAfterRelaunch() async throws {
-        let endpoint = uniqueEndpoint(), directory = try TestDirectory(), local = try TestDirectory()
         let preferences = try TestPreferences()
         let target = try directory.file("data.txt", contents: "original")
         let edit = try local.file("data.txt", contents: "edited")
-        let server = FakeRemoteFileSystem()
         let first = RemoteConnections(connector: { _ in throw RemoteError.notConnected(endpoint.displayName) },
                                       journal: SwapJournal(defaults: preferences.defaults))
         first.install(server, for: endpoint)
@@ -159,13 +170,9 @@ struct RemoteConnectionsTests {
 
     @Test(arguments: [false, true])
     func concurrentCallersWaitForSwapSettlement(duringLogin: Bool) async throws {
-        let endpoint = uniqueEndpoint(), directory = try TestDirectory()
-        let path = directory.path("data.txt")
-        let backup = try directory.file(".data.old", contents: "original")
-        let journal = SwapJournal(defaults: nil)
-        journal.add(PendingSwap(endpoint: endpoint, path: path.path, backup: backup.path, staging: nil))
-        let loginStarted = ConnectionTestGate(), finishLogin = ConnectionTestGate()
-        let settlementStarted = ConnectionTestGate(), finishSettlement = ConnectionTestGate()
+        journal.add(try interruptedSwap())
+        let loginStarted = TestGate(), finishLogin = TestGate()
+        let settlementStarted = TestGate(), finishSettlement = TestGate()
         let system = FakeRemoteFileSystem(beforeList: {
             await settlementStarted.open()
             await finishSettlement.wait()
@@ -208,7 +215,7 @@ struct RemoteConnectionsTests {
 
     @Test(arguments: [false, true])
     func legacyJournalsKeepAmbiguousBackups(hasStaging: Bool) async throws {
-        let endpoint = uniqueEndpoint(), directory = try TestDirectory(), preferences = try TestPreferences()
+        let preferences = try TestPreferences()
         let target = try directory.file("data.txt", contents: "other client's data")
         let backup = try directory.file(".data.old", contents: "original")
         let staging = hasStaging ? try directory.file(".data.part", contents: "replacement") : nil
@@ -233,7 +240,7 @@ struct RemoteConnectionsTests {
     }
 
     @Test func legacyUploadsUseTheirStagingPathToConfirmCommit() async throws {
-        let endpoint = uniqueEndpoint(), directory = try TestDirectory(), preferences = try TestPreferences()
+        let preferences = try TestPreferences()
         let target = try directory.file("data.txt", contents: "replacement")
         let backup = try directory.file(".data.old", contents: "original")
         SwapJournal(defaults: preferences.defaults).add(PendingSwap(endpoint: endpoint, path: target.path,
@@ -247,10 +254,8 @@ struct RemoteConnectionsTests {
     }
 
     @Test func aSourceInsideTheReplacedDirectoryIsNeverMovedAside() async throws {
-        let endpoint = uniqueEndpoint(), directory = try TestDirectory()
         let source = try directory.file("data.txt/data.txt", contents: "replacement")
         try directory.file("data.txt/original.txt", contents: "original")
-        let server = FakeRemoteFileSystem()
         let connections = RemoteConnections(connector: { _ in server }, journal: SwapJournal(defaults: nil))
         await #expect(throws: RemoteError.self) {
             try await connections.commit(source.path, to: source.deletingLastPathComponent().path,
@@ -264,13 +269,8 @@ struct RemoteConnectionsTests {
 
     @Test(arguments: [false, true])
     func aConnectionDroppedBySwapSettlementIsReconnectedBeforeAMutation(restore: Bool) async throws {
-        let endpoint = uniqueEndpoint(), directory = try TestDirectory()
-        let path = directory.path("data.txt")
         if !restore { try directory.file("data.txt", contents: "new") }
-        let backup = try directory.file(".data.old", contents: "old")
-        let journal = SwapJournal(defaults: nil)
-        journal.add(PendingSwap(endpoint: endpoint, path: path.path, backup: backup.path, staging: nil,
-                               source: directory.path("replacement.txt").path))
+        journal.add(try interruptedSwap(source: directory.path("replacement.txt")))
         let dropped = FakeRemoteFileSystem(), replacement = FakeRemoteFileSystem()
         dropped.simulateConnectionDrop(restore ? "rename" : "removeFile", applied: false)
         var attempts = 0
@@ -289,18 +289,14 @@ struct RemoteConnectionsTests {
         #expect(try await connections.fileSystem(for: endpoint) === replacement)
         #expect(connections.connected == [endpoint] && FileManager.default.fileExists(atPath: directory.path("created.txt").path))
         #expect(journal.swaps.isEmpty && !FileManager.default.fileExists(atPath: backup.path))
-        #expect(try String(contentsOf: path, encoding: .utf8) == (restore ? "old" : "new"))
+        #expect(try String(contentsOf: path, encoding: .utf8) == (restore ? "original" : "new"))
     }
 
     @Test func liveConnectionsSettleNewJournalWorkBeforeUse() async throws {
-        let endpoint = uniqueEndpoint(), directory = try TestDirectory()
-        let path = directory.path("data.txt")
-        let backup = try directory.file(".data.old", contents: "original")
-        let journal = SwapJournal(defaults: nil)
         let system = FakeRemoteFileSystem()
         let connections = RemoteConnections(connector: { _ in throw RemoteError.failed("unexpected login") }, journal: journal)
         connections.install(system, for: endpoint)
-        journal.add(PendingSwap(endpoint: endpoint, path: path.path, backup: backup.path, staging: nil))
+        journal.add(try interruptedSwap())
         system.fail("rename", with: RemoteError.failed("permission"))
         var mutations = 0
 
@@ -319,11 +315,7 @@ struct RemoteConnectionsTests {
     }
 
     @Test func repeatedRecoveryDropsKeepTheJournalAndBlockMutations() async throws {
-        let endpoint = uniqueEndpoint(), directory = try TestDirectory()
-        let path = directory.path("data.txt")
-        let backup = try directory.file(".data.old", contents: "original")
-        let journal = SwapJournal(defaults: nil)
-        journal.add(PendingSwap(endpoint: endpoint, path: path.path, backup: backup.path, staging: nil))
+        journal.add(try interruptedSwap())
         let first = FakeRemoteFileSystem(), second = FakeRemoteFileSystem(), recovered = FakeRemoteFileSystem()
         first.simulateConnectionDrop("rename", applied: false)
         second.simulateConnectionDrop("rename", applied: false)
@@ -347,11 +339,7 @@ struct RemoteConnectionsTests {
     }
 
     @Test func activeSwapsAreNotSettledByConnectionAcquisition() async throws {
-        let endpoint = uniqueEndpoint(), directory = try TestDirectory()
-        let path = directory.path("data.txt")
-        let backup = try directory.file(".data.old", contents: "original")
-        let journal = SwapJournal(defaults: nil)
-        let swap = PendingSwap(endpoint: endpoint, path: path.path, backup: backup.path, staging: nil)
+        let swap = try interruptedSwap()
         journal.add(swap)
         let connections = RemoteConnections(connector: { _ in FakeRemoteFileSystem() }, journal: journal)
         connections.swapsInFlight.insert(swap)
@@ -364,7 +352,6 @@ struct RemoteConnectionsTests {
     }
 
     @Test func failedSignInsAreNotCached() async throws {
-        let endpoint = uniqueEndpoint()
         var attempts = 0
         let connections = RemoteConnections { _ in
             attempts += 1
@@ -378,7 +365,7 @@ struct RemoteConnectionsTests {
     }
 
     @Test func disconnectingLeavesTheServerInEveryTab() async throws {
-        let endpoint = uniqueEndpoint(), other = uniqueEndpoint()
+        let other = uniqueEndpoint()
         let connections = RemoteConnections { _ in FakeRemoteFileSystem() }
         let onServer = BrowserTab(url: endpoint.url(path: "/srv/data"))
         let elsewhere = BrowserTab(url: other.url(path: "/home"))
@@ -390,7 +377,7 @@ struct RemoteConnectionsTests {
     }
 
     @Test func disconnectInvalidatesAnUnfinishedLogin() async throws {
-        let endpoint = uniqueEndpoint(), started = ConnectionTestGate(), finish = ConnectionTestGate()
+        let started = TestGate(), finish = TestGate()
         let system = FakeRemoteFileSystem()
         var attempts = 0, requested = false, mutations = 0
         let connections = RemoteConnections { _ in
@@ -416,11 +403,8 @@ struct RemoteConnectionsTests {
     }
 
     @Test func disconnectDuringRecoveryKeepsTheJournalAndDoesNotReconnect() async throws {
-        let endpoint = uniqueEndpoint(), directory = try TestDirectory()
-        let path = directory.path("data.txt"), backup = try directory.file(".data.old", contents: "original")
-        let journal = SwapJournal(defaults: nil)
-        journal.add(PendingSwap(endpoint: endpoint, path: path.path, backup: backup.path, staging: nil))
-        let started = ConnectionTestGate(), finish = ConnectionTestGate()
+        journal.add(try interruptedSwap())
+        let started = TestGate(), finish = TestGate()
         let system = FakeRemoteFileSystem(beforeList: {
             await started.open()
             await finish.wait()
@@ -447,9 +431,8 @@ struct RemoteConnectionsTests {
 
     @Test(arguments: [false, true])
     func staleReadinessDoesNotClearANewerAttempt(failing: Bool) async throws {
-        let endpoint = uniqueEndpoint()
-        let oldStarted = ConnectionTestGate(), finishOld = ConnectionTestGate()
-        let finishNew = ConnectionTestGate()
+        let oldStarted = TestGate(), finishOld = TestGate()
+        let finishNew = TestGate()
         let old = FakeRemoteFileSystem(), current = FakeRemoteFileSystem()
         var attempts = 0, replacementRequested = false, requested = false
         let connections = RemoteConnections { _ in
@@ -492,7 +475,7 @@ struct RemoteConnectionsTests {
 
     @Test(arguments: [false, true], [false, true])
     func disconnectedOperationsCannotRetryOrDropAReplacement(reading: Bool, replacing: Bool) async throws {
-        let endpoint = uniqueEndpoint(), started = ConnectionTestGate(), finish = ConnectionTestGate()
+        let started = TestGate(), finish = TestGate()
         let old = FakeRemoteFileSystem(), current = FakeRemoteFileSystem()
         var attempts = 0
         let connections = RemoteConnections { _ in
@@ -521,7 +504,7 @@ struct RemoteConnectionsTests {
     }
 
     @Test func installingAConnectionInvalidatesAnUnfinishedLogin() async throws {
-        let endpoint = uniqueEndpoint(), started = ConnectionTestGate(), finish = ConnectionTestGate()
+        let started = TestGate(), finish = TestGate()
         let old = FakeRemoteFileSystem(), installed = FakeRemoteFileSystem()
         let connections = RemoteConnections { _ in
             await started.open()
@@ -541,7 +524,7 @@ struct RemoteConnectionsTests {
 
     @Test(arguments: [false, true])
     func lateFailuresDoNotEvictAnAutomaticReconnect(reading: Bool) async throws {
-        let endpoint = uniqueEndpoint(), started = ConnectionTestGate(), finish = ConnectionTestGate()
+        let started = TestGate(), finish = TestGate()
         let old = FakeRemoteFileSystem(), current = FakeRemoteFileSystem()
         var attempts = 0, calls = 0
         let connections = RemoteConnections { _ in
@@ -577,28 +560,25 @@ struct RemoteConnectionsTests {
     }
 }
 
-private actor ConnectionTestGate {
-    private var isOpen = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
-
-    func wait() async {
-        guard !isOpen else { return }
-        await withCheckedContinuation { waiters.append($0) }
-    }
-
-    func open() {
-        isOpen = true
-        for waiter in waiters { waiter.resume() }
-        waiters.removeAll()
-    }
-}
-
 @MainActor
 struct SFTPLoginTests {
-    private func login(_ sites: SFTPSites, results: [Result<Void, Error>], asked: @escaping @MainActor (SFTPLogin.Prompt) -> SFTPLogin.Answer?) -> (SFTPLogin, () -> [SFTPCredentials]) {
+    private let directory: TestDirectory, preferences: TestPreferences, sites: SFTPSites
+    /// "u@h", which isn't saved yet.
+    private let site: SFTPSite
+
+    init() throws {
+        directory = try TestDirectory()
+        preferences = try TestPreferences()
+        sites = SFTPSites(defaults: preferences.defaults, secrets: MemorySecrets())
+        var site = SFTPSite()
+        site.host = "h"; site.username = "u"
+        self.site = site
+    }
+
+    private func login(results: [Result<Void, Error>], asked: @escaping @MainActor (SFTPLogin.Prompt) -> SFTPLogin.Answer?) -> (SFTPLogin, () -> [SFTPCredentials]) {
         var tried: [SFTPCredentials] = []
         var remaining = results
-        var login = SFTPLogin(sites: sites, hostKeys: SFTPHostKeys(defaults: sites.defaultsForTests))
+        var login = SFTPLogin(sites: sites, hostKeys: SFTPHostKeys(defaults: preferences.defaults))
         login.ask = asked
         login.connect = { _, credentials, _ in
             tried.append(credentials)
@@ -609,14 +589,10 @@ struct SFTPLoginTests {
     }
 
     @Test func savedPasswordsAreUsedAndWrongOnesAskedAgain() async throws {
-        let preferences = try TestPreferences()
-        let sites = SFTPSites(defaults: preferences.defaults, secrets: MemorySecrets())
-        var site = SFTPSite()
-        site.host = "h"; site.username = "u"
         sites.save(site, password: "old")
         var prompts: [SFTPLogin.Prompt] = []
         let denied = RemoteError.authenticationFailed(site.endpoint.displayName)
-        let (login, tried) = login(sites, results: [.failure(denied), .success(())]) { prompt in
+        let (login, tried) = login(results: [.failure(denied), .success(())]) { prompt in
             prompts.append(prompt)
             return SFTPLogin.Answer(secret: "new", remember: true)
         }
@@ -627,58 +603,50 @@ struct SFTPLoginTests {
     }
 
     @Test func onlyAcceptedSecretsAreRemembered() async throws {
-        let preferences = try TestPreferences()
-        let sites = SFTPSites(defaults: preferences.defaults, secrets: MemorySecrets())
-        var site = SFTPSite()
-        site.host = "h"; site.username = "u"
+        var site = self.site
         sites.save(site)
         let denied = RemoteError.authenticationFailed(site.endpoint.displayName)
         for failure in [denied, RemoteError.notConnected("h")] {
-            let (login, _) = login(sites, results: [.failure(failure), .failure(denied), .failure(denied)]) { _ in .init(secret: "wrong", remember: true) }
+            let (login, _) = login(results: [.failure(failure), .failure(denied), .failure(denied)]) { _ in .init(secret: "wrong", remember: true) }
             await #expect(throws: failure) { _ = try await login.connect(site.endpoint) }
             #expect(sites.password(for: site) == nil)
         }
         site.authentication = .privateKey
-        let directory = try TestDirectory()
         site.keyPath = try directory.file("id_ed25519", contents: "key").path
         sites.save(site)
         let unreadable = RemoteError.unsupportedKey(site.keyPath)
-        let (keyLogin, _) = login(sites, results: [.failure(SFTPFileSystem.KeyNeedsPassphrase()), .failure(unreadable), .failure(unreadable)]) { _ in .init(secret: "wrong", remember: true) }
+        let (keyLogin, _) = login(results: [.failure(SFTPFileSystem.KeyNeedsPassphrase()), .failure(unreadable), .failure(unreadable)]) { _ in .init(secret: "wrong", remember: true) }
         await #expect(throws: unreadable) { _ = try await keyLogin.connect(site.endpoint) }
         #expect(sites.passphrase(for: site) == nil)
     }
 
     @Test func unsavedServersAskAndGiveUpAfterThreeTries() async throws {
-        let preferences = try TestPreferences()
-        let sites = SFTPSites(defaults: preferences.defaults, secrets: MemorySecrets())
         let endpoint = uniqueEndpoint()
         let denied = RemoteError.authenticationFailed(endpoint.displayName)
         var prompts = 0
-        let (login, tried) = login(sites, results: [.failure(denied), .failure(denied), .failure(denied)]) { _ in
+        let (login, tried) = login(results: [.failure(denied), .failure(denied), .failure(denied)]) { _ in
             prompts += 1
             return SFTPLogin.Answer(secret: "p\(prompts)", remember: true)
         }
         await #expect(throws: denied) { _ = try await login.connect(endpoint) }
         #expect(prompts == 3 && tried().count == 3)
 
-        let (cancelled, _) = self.login(sites, results: []) { _ in nil }
+        let (cancelled, _) = self.login(results: []) { _ in nil }
         await #expect(throws: CancellationError.self) { _ = try await cancelled.connect(endpoint) }
     }
 
     @Test func keysAskForTheirPassphrase() async throws {
-        let preferences = try TestPreferences(), directory = try TestDirectory()
-        let sites = SFTPSites(defaults: preferences.defaults, secrets: MemorySecrets())
-        var site = SFTPSite()
-        site.host = "h"; site.username = "u"; site.authentication = .privateKey
+        var site = self.site
+        site.authentication = .privateKey
         site.keyPath = directory.path("missing").path
         sites.save(site)
-        let (missing, _) = login(sites, results: []) { _ in nil }
+        let (missing, _) = login(results: []) { _ in nil }
         await #expect(throws: RemoteError.self) { _ = try await missing.connect(site.endpoint) }
 
         site.keyPath = try directory.file("id_ed25519", contents: "key").path
         sites.save(site)
         var prompts: [SFTPLogin.Prompt] = []
-        let (login, tried) = login(sites, results: [.failure(SFTPFileSystem.KeyNeedsPassphrase()), .failure(RemoteError.unsupportedKey(site.keyPath)), .success(())]) { prompt in
+        let (login, tried) = login(results: [.failure(SFTPFileSystem.KeyNeedsPassphrase()), .failure(RemoteError.unsupportedKey(site.keyPath)), .success(())]) { prompt in
             prompts.append(prompt)
             return SFTPLogin.Answer(secret: "phrase\(prompts.count)", remember: true)
         }
@@ -689,8 +657,7 @@ struct SFTPLoginTests {
     }
 
     @Test func signsInToARealServerWithASavedKeySite() async throws {
-        let server = try LocalSSHServer(), preferences = try TestPreferences()
-        let sites = SFTPSites(defaults: preferences.defaults, secrets: MemorySecrets())
+        let server = try LocalSSHServer()
         var site = SFTPSite()
         site.host = "127.0.0.1"; site.port = server.port; site.username = NSUserName()
         site.authentication = .privateKey
@@ -717,9 +684,4 @@ struct SFTPLoginTests {
         #expect(await system.isConnected)
         await system.close()
     }
-}
-
-private extension SFTPSites {
-    /// Host keys for login tests aren't checked (the connection is stubbed), so any defaults will do.
-    var defaultsForTests: UserDefaults { UserDefaults(suiteName: "FolderaTests.hostKeys.\(UUID())")! }
 }

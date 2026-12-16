@@ -6,6 +6,32 @@ import Testing
 @Suite(.serialized)
 @MainActor
 struct RemoteTransferTests {
+    /// Two servers, whose files are those of the folders below.
+    private let endpoint = uniqueEndpoint(), other = uniqueEndpoint()
+    private let server: FakeRemoteFileSystem, otherServer: FakeRemoteFileSystem
+    private let local: TestDirectory, remote: TestDirectory
+    private let source: TestDirectory, destination: TestDirectory, linked: TestDirectory
+    private let errors = ErrorCollector()
+
+    init() throws {
+        server = installFakeServer(endpoint)
+        otherServer = installFakeServer(other)
+        local = try TestDirectory()
+        remote = try TestDirectory()
+        source = try TestDirectory()
+        destination = try TestDirectory()
+        linked = try TestDirectory()
+    }
+
+    /// Where a transfer in `direction` puts its items: `destination`, on this Mac or on a server.
+    private func folder(_ direction: Direction) -> URL {
+        switch direction {
+        case .upload: endpoint.url(path: destination.url.path)
+        case .download: destination.url
+        case .betweenServers: other.url(path: destination.url.path)
+        }
+    }
+
     nonisolated enum Direction: CaseIterable, Sendable { case upload, download, betweenServers }
     nonisolated enum ReplacementKind: CaseIterable, Sendable { case edit, copy, move }
 
@@ -22,11 +48,10 @@ struct RemoteTransferTests {
 
     @Test(arguments: [UInt32(0o600), 0o755])
     func editingReplacementPreservesPermissions(permissions: UInt32) async throws {
-        let local = try TestDirectory(), remote = try TestDirectory()
         let original = try remote.file("private.txt", contents: "OLD")
         try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: permissions)], ofItemAtPath: original.path)
         let replacement = try local.file("new.txt", contents: "NEW")
-        let endpoint = uniqueEndpoint(), server = FakeRemoteFileSystem()
+        let server = FakeRemoteFileSystem()
         let connections = RemoteConnections { _ in server }
         try await connections.upload(replacement, replacing: original.path, on: endpoint) { _ in }
         #expect(try String(contentsOf: original, encoding: .utf8) == "NEW")
@@ -34,7 +59,6 @@ struct RemoteTransferTests {
     }
 
     @Test func permissionFailureKeepsTheOriginalAndCleansStaging() async throws {
-        let local = try TestDirectory(), remote = try TestDirectory()
         let original = try remote.file("private.txt", contents: "KEEP")
         let replacement = try local.file("new.txt", contents: "NEW")
         let server = FakeRemoteFileSystem()
@@ -48,7 +72,6 @@ struct RemoteTransferTests {
     }
 
     @Test func editingReplacementRefusesSymbolicLinks() async throws {
-        let local = try TestDirectory(), remote = try TestDirectory()
         let original = try remote.file("target", contents: "KEEP")
         let link = remote.path("link")
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: original)
@@ -63,7 +86,6 @@ struct RemoteTransferTests {
     }
 
     @Test func remoteSizePreparationStopsAfterCancellation() async throws {
-        let remote = try TestDirectory()
         try remote.file("nested/file.txt")
         let progress = TransferProgress()
         let server = FakeRemoteFileSystem(beforeList: { progress.cancel() })
@@ -73,8 +95,6 @@ struct RemoteTransferTests {
     }
 
     @Test func uploadsAndDownloadsFilesAndFolders() async throws {
-        let endpoint = uniqueEndpoint(), local = try TestDirectory(), remote = try TestDirectory()
-        let server = installFakeServer(endpoint)
         let file = try local.file("report.txt", contents: "12345")
         try local.file("Project/src/main.swift", contents: "print()")
         try FileManager.default.createSymbolicLink(at: local.path("Project/loop"), withDestinationURL: local.path("Project"))
@@ -94,22 +114,13 @@ struct RemoteTransferTests {
 
     @Test(arguments: Direction.allCases)
     func movesNeverDiscardDirectoryLinks(_ direction: Direction) async throws {
-        let endpoint = uniqueEndpoint(), other = uniqueEndpoint()
-        let source = try TestDirectory(), destination = try TestDirectory(), linked = try TestDirectory()
-        let errors = ErrorCollector()
-        installFakeServer(endpoint)
-        installFakeServer(other)
         let tree = try source.folder("tree")
         try source.file("tree/report.txt")
         let link = source.path("tree/link")
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: linked.url)
         try destination.file("tree/original.txt", contents: "original")
         let sourceURL = direction == .upload ? tree : endpoint.url(path: tree.path)
-        let destinationURL: URL = switch direction {
-        case .upload: endpoint.url(path: destination.url.path)
-        case .download: destination.url
-        case .betweenServers: other.url(path: destination.url.path)
-        }
+        let destinationURL = folder(direction)
         let pasteboard = NSPasteboard(name: .init("FolderaTests.\(UUID())"))
         let clipboard = FileClipboard(pasteboard: pasteboard)
         clipboard.cut([sourceURL])
@@ -149,7 +160,6 @@ struct RemoteTransferTests {
 
     /// Files picked on their own take turns like those of a folder, and one failing leaves the others whole or untouched.
     @Test func filesPickedOnTheirOwnAreCopiedTogether() async throws {
-        let endpoint = uniqueEndpoint(), local = try TestDirectory(), remote = try TestDirectory(), errors = ErrorCollector()
         let running = Counter()
         let server = FakeRemoteFileSystem(beforeUpload: {
             running.enter()
@@ -192,10 +202,7 @@ struct RemoteTransferTests {
     /// Search results can hold items with the same name from different folders.
     @Test(arguments: [false, true])
     func itemsWithTheSameNameAreAllKept(replacing: Bool) async throws {
-        let endpoint = uniqueEndpoint(), local = try TestDirectory(), remote = try TestDirectory()
-        installFakeServer(endpoint)
         if replacing { try remote.file("report.pdf", contents: "old") }
-        let errors = ErrorCollector()
         let sources = [try local.file("a/report.pdf", contents: "A"), try local.file("b/report.pdf", contents: "B")]
         let result = await transfers(choice: .alertFirstButtonReturn).run(.copy, sources, into: endpoint.url(path: remote.url.path))
         #expect(result.error == nil && errors.errors.isEmpty)
@@ -204,9 +211,6 @@ struct RemoteTransferTests {
     }
 
     @Test func downloadsReuseDirectoryListingMetadata() async throws {
-        let endpoint = uniqueEndpoint(), source = try TestDirectory(), destination = try TestDirectory()
-        let errors = ErrorCollector()
-        let server = installFakeServer(endpoint)
         for index in 0..<12 { try source.file("tree/file-\(index).txt", contents: "data") }
         let result = await transfers().run(.copy, [endpoint.url(path: source.path("tree").path)], into: destination.url)
         #expect(result.error == nil && errors.errors.isEmpty)
@@ -217,11 +221,6 @@ struct RemoteTransferTests {
 
     @Test(arguments: [false, true])
     func bulkRemoteCopiesListTheSourceParentOnce(betweenServers: Bool) async throws {
-        let endpoint = uniqueEndpoint(), other = uniqueEndpoint()
-        let source = try TestDirectory(), destination = try TestDirectory()
-        let errors = ErrorCollector()
-        let server = installFakeServer(endpoint)
-        installFakeServer(other)
         var selected: [URL] = []
         for index in 0..<1_000 {
             let file = try source.file("file-\(index).txt", contents: "data-\(index)")
@@ -240,10 +239,6 @@ struct RemoteTransferTests {
     }
 
     @Test func sourceMetadataIsGroupedByEndpointAndParent() async throws {
-        let endpoint = uniqueEndpoint(), other = uniqueEndpoint()
-        let source = try TestDirectory(), destination = try TestDirectory()
-        let errors = ErrorCollector()
-        let server = installFakeServer(endpoint), otherServer = installFakeServer(other)
         var selected: [URL] = []
         for index in 0..<12 {
             let parent = index < 8 ? "first" : "second"
@@ -261,9 +256,6 @@ struct RemoteTransferTests {
     }
 
     @Test func sourceMetadataIsNotReusedAcrossTransfers() async throws {
-        let endpoint = uniqueEndpoint(), source = try TestDirectory(), destination = try TestDirectory()
-        let linked = try TestDirectory(), errors = ErrorCollector()
-        let server = installFakeServer(endpoint)
         let file = try source.file("item", contents: "original")
         let remote = endpoint.url(path: file.path)
         let transfers = transfers(choice: .alertFirstButtonReturn)
@@ -282,7 +274,7 @@ struct RemoteTransferTests {
 
     @Test(arguments: [false, true])
     func directRemoteDirectoryLinksAreNotDereferencedOnARealServer(moving: Bool) async throws {
-        let server = try LocalSSHServer(), source = try TestDirectory(), destination = try TestDirectory()
+        let server = try LocalSSHServer()
         let target = try source.folder("target")
         try source.file("target/data.txt", contents: "original")
         let link = source.path("shortcut")
@@ -290,7 +282,6 @@ struct RemoteTransferTests {
         let system = try await server.connect()
         let connections = RemoteConnections { _ in throw RemoteError.failed("unexpected login") }
         connections.install(system, for: server.endpoint)
-        let errors = ErrorCollector()
         var transfers = transfers()
         transfers.connections = connections
 
@@ -305,20 +296,12 @@ struct RemoteTransferTests {
 
     @Test(arguments: Direction.allCases, [false, true])
     func directDirectoryLinksAreRejectedOrOmitted(_ direction: Direction, moving: Bool) async throws {
-        let endpoint = uniqueEndpoint(), other = uniqueEndpoint()
-        let source = try TestDirectory(), destination = try TestDirectory(), linked = try TestDirectory()
-        let errors = ErrorCollector()
-        let server = installFakeServer(endpoint), otherServer = installFakeServer(other)
         try linked.file("data.txt", contents: "linked data")
         let link = source.path("shortcut")
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: linked.url)
         try destination.file("shortcut/original.txt", contents: "original")
         let sourceURL = direction == .upload ? link : endpoint.url(path: link.path)
-        let destinationURL: URL = switch direction {
-        case .upload: endpoint.url(path: destination.url.path)
-        case .download: destination.url
-        case .betweenServers: other.url(path: destination.url.path)
-        }
+        let destinationURL = folder(direction)
 
         let result = await transfers(choice: .alertFirstButtonReturn).run(moving ? .move : .copy, [sourceURL], into: destinationURL)
         #expect((result.error != nil) == moving && errors.errors.count == (moving ? 1 : 0))
@@ -333,20 +316,11 @@ struct RemoteTransferTests {
 
     @Test(arguments: Direction.allCases)
     func copiesOmitSelectedDirectoryLinksButContinueWithOtherItems(_ direction: Direction) async throws {
-        let endpoint = uniqueEndpoint(), other = uniqueEndpoint()
-        let source = try TestDirectory(), destination = try TestDirectory(), linked = try TestDirectory()
-        let errors = ErrorCollector()
-        installFakeServer(endpoint)
-        installFakeServer(other)
         let link = source.path("shortcut")
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: linked.url)
         let file = try source.file("file.txt", contents: "keep")
         let sources = direction == .upload ? [link, file] : [link, file].map { endpoint.url(path: $0.path) }
-        let destinationURL: URL = switch direction {
-        case .upload: endpoint.url(path: destination.url.path)
-        case .download: destination.url
-        case .betweenServers: other.url(path: destination.url.path)
-        }
+        let destinationURL = folder(direction)
 
         let result = await transfers().run(.copy, sources, into: destinationURL)
         #expect(result.error == nil && errors.errors.isEmpty && result.results == [RemoteTransfers.child(destinationURL, "file.txt")])
@@ -355,8 +329,6 @@ struct RemoteTransferTests {
     }
 
     @Test func sameServerCopiesOmitDirectoryLinksButMovesRenameThem() async throws {
-        let endpoint = uniqueEndpoint(), source = try TestDirectory(), destination = try TestDirectory(), linked = try TestDirectory()
-        let errors = ErrorCollector()
         let system = installFakeServer(endpoint)
         let link = source.path("shortcut")
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: linked.url)
@@ -373,11 +345,6 @@ struct RemoteTransferTests {
 
     @Test(arguments: [false, true])
     func committedMovesCannotReplayAfterPartialSourceDeletion(betweenServers: Bool) async throws {
-        let endpoint = uniqueEndpoint(), other = uniqueEndpoint()
-        let source = try TestDirectory(), destination = try TestDirectory()
-        let errors = ErrorCollector()
-        let server = installFakeServer(endpoint)
-        installFakeServer(other)
         try source.file("tree/a.txt", contents: "alpha")
         try source.file("tree/b.txt", contents: "beta")
         let sourceURL = endpoint.url(path: source.path("tree").path)
@@ -401,8 +368,6 @@ struct RemoteTransferTests {
     }
 
     @Test func conflictsMovesAndCopiesOnOneServer() async throws {
-        let endpoint = uniqueEndpoint(), local = try TestDirectory(), remote = try TestDirectory()
-        let server = installFakeServer(endpoint)
         let file = try local.file("a.txt", contents: "new")
         try remote.file("a.txt", contents: "old")
         let folder = endpoint.url(path: remote.url.path)
@@ -438,9 +403,6 @@ struct RemoteTransferTests {
     }
 
     @Test func failuresAndCancellationStopTheTransfer() async throws {
-        let endpoint = uniqueEndpoint(), local = try TestDirectory(), remote = try TestDirectory()
-        let errors = ErrorCollector()
-        let server = installFakeServer(endpoint)
         let file = try local.file("a.txt")
         server.fail("upload", with: RemoteError.failed("quota"))
         let failed = await transfers().run(.copy, [file], into: endpoint.url(path: remote.url.path))
@@ -462,9 +424,6 @@ struct RemoteTransferTests {
     }
 
     @Test func failedTransfersLeaveNoPartialItemsAndKeepWhatTheyWouldReplace() async throws {
-        let endpoint = uniqueEndpoint(), local = try TestDirectory(), remote = try TestDirectory()
-        let errors = ErrorCollector()
-        let server = installFakeServer(endpoint)
         let file = try local.file("data.bin", contents: String(repeating: "x", count: 1_000))
         try remote.file("data.bin", contents: "original")
         let folder = endpoint.url(path: remote.url.path)
@@ -497,9 +456,6 @@ struct RemoteTransferTests {
     }
 
     @Test func replacingNeverLosesTheOriginalWhenTheFinalRenameFails() async throws {
-        let endpoint = uniqueEndpoint(), local = try TestDirectory(), remote = try TestDirectory()
-        let errors = ErrorCollector()
-        let server = installFakeServer(endpoint)
         let file = try local.file("data.txt", contents: "new")
         try remote.file("data.txt", contents: "original")
         let folder = endpoint.url(path: remote.url.path)
@@ -537,11 +493,9 @@ struct RemoteTransferTests {
     }
 
     @Test func cutAndPasteWithAServerClearsTheClipboardAndDropsRefreshTheFolder() async throws {
-        let endpoint = uniqueEndpoint(), local = try TestDirectory(), remote = try TestDirectory(), preferences = try TestPreferences()
-        installFakeServer(endpoint)
+        let preferences = try TestPreferences()
         let folder = endpoint.url(path: remote.url.path)
-        let tab = BrowserTab(url: folder, settings: AppSettings(defaults: preferences.defaults))
-        try await eventually { !tab.isLoading }
+        let tab = try await loadedTab(folder, settings: AppSettings(defaults: preferences.defaults))
 
         let pasteboard = NSPasteboard(name: .init("FolderaTests.\(UUID())"))
         let clipboard = FileClipboard(pasteboard: pasteboard)
@@ -560,8 +514,7 @@ struct RemoteTransferTests {
 
     @Test(arguments: ReplacementKind.allCases)
     func destinationRacesPreserveAllCopiesAndJournal(kind: ReplacementKind) async throws {
-        let endpoint = uniqueEndpoint(), local = try TestDirectory(), remote = try TestDirectory()
-        let preferences = try TestPreferences(), errors = ErrorCollector()
+        let preferences = try TestPreferences()
         let target = try remote.file("data.txt", contents: "original")
         let localSource = try local.file("data.txt", contents: "replacement")
         let moveSource = try remote.file("source/data.txt", contents: "replacement")
@@ -628,8 +581,6 @@ struct RemoteTransferTests {
     /// A dropped connection may lose a rename's reply after the server carried it out. Foldera reconnects,
     /// looks, and either finishes the replace or puts the original back.
     @Test func replacingRecoversFromDroppedConnections() async throws {
-        let endpoint = uniqueEndpoint(), local = try TestDirectory(), remote = try TestDirectory()
-        let errors = ErrorCollector()
         let server = FakeRemoteFileSystem()
         let connections = RemoteConnections { _ in server.reconnect() }
         connections.install(server, for: endpoint)
@@ -706,14 +657,11 @@ struct RemoteTransferTests {
         #expect(delegate.applicationShouldTerminate(NSApplication.shared) == .terminateNow)
 
         // A saved copy the server won't take: uploading is tried once more, then the user is asked.
-        let endpoint = uniqueEndpoint(), remote = try TestDirectory(), cache = try TestDirectory()
-        let errors = ErrorCollector()
-        let server = installFakeServer(endpoint)
+        let cache = try TestDirectory()
         let file = try remote.file("page.html", contents: "v1")
         let editing = RemoteEditing(folder: cache.url, openFile: { _ in }, retryDelay: 60)
         let local = try await editing.open(endpoint.url(path: file.path))
-        try "v2".write(to: local, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(5)], ofItemAtPath: local.path)
+        try saveEdit("v2", to: local)
         delegate.editing = editing
         var asked: [[String]] = [], replies: [Bool] = []
         delegate.confirm = { asked.append($0); return false }
@@ -733,8 +681,6 @@ struct RemoteTransferTests {
     }
 
     @Test func fileTransfersHandOffRemoteWork() async throws {
-        let endpoint = uniqueEndpoint(), local = try TestDirectory(), remote = try TestDirectory()
-        installFakeServer(endpoint)
         let file = try local.file("handoff.txt")
         let result = await FileTransfers.shared.run(.copy, [file], into: endpoint.url(path: remote.url.path))
         #expect(result.error == nil && FileManager.default.fileExists(atPath: remote.path("handoff.txt").path))
@@ -745,8 +691,6 @@ struct RemoteTransferTests {
     }
 
     @Test func pasteboardsCarryServerItemsAndDropsChooseMoveOrCopy() async throws {
-        let endpoint = uniqueEndpoint(), other = uniqueEndpoint(), local = try TestDirectory(), remote = try TestDirectory()
-        installFakeServer(endpoint)
         let pasteboard = NSPasteboard(name: .init("FolderaTests.\(UUID())"))
         let item = endpoint.url(path: remote.path("x y.txt").path)
         let file = try local.file("f.txt")

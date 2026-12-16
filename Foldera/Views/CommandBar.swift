@@ -58,7 +58,7 @@ struct CommandBar: View {
             VerticalSeparator()
 
             MenuButton(help: L10n.text("Sort items")) {
-                sortMenu()
+                ContextMenus.sortMenu(tab: tab)
             } label: {
                 labeled(L10n.text("Sort"), symbol: "arrow_sort_regular", dropdown: true)
             }
@@ -141,19 +141,6 @@ struct CommandBar: View {
         .frame(height: 18)
     }
 
-    func sortMenu() -> NSMenu {
-        let menu = NSMenu()
-        for field in SortField.allCases {
-            menu.add(field.title, checked: tab.sort.field == field) {
-                tab.sort.field = field
-            }
-        }
-        menu.addSeparator()
-        menu.add(L10n.text("Ascending"), checked: tab.sort.ascending) { tab.sort.ascending = true }
-        menu.add(L10n.text("Descending"), checked: !tab.sort.ascending) { tab.sort.ascending = false }
-        return menu
-    }
-
     func viewMenu() -> NSMenu {
         let menu = NSMenu()
         for mode in ViewMode.allCases {
@@ -165,8 +152,6 @@ struct CommandBar: View {
         menu.add(L10n.text("Compact view"), symbol: "arrow.down.right.and.arrow.up.left", checked: settings.compactView) {
             settings.compactView.toggle()
         }
-        let show = NSMenuItem(title: L10n.text("Show"), action: nil, keyEquivalent: "")
-        show.image = NSImage(systemSymbolName: "eye", accessibilityDescription: nil)
         let showMenu = NSMenu()
         showMenu.add(L10n.text("Navigation pane"), checked: settings.showNavigationPane) { settings.showNavigationPane.toggle() }
         showMenu.add(L10n.text("Details pane"), checked: settings.sidePane == .details) { settings.toggle(.details) }
@@ -174,16 +159,13 @@ struct CommandBar: View {
         showMenu.addSeparator()
         showMenu.add(L10n.text("File name extensions"), checked: settings.showExtensions) { settings.showExtensions.toggle() }
         showMenu.add(L10n.text("Hidden items"), checked: settings.showHiddenFiles) { settings.showHiddenFiles.toggle() }
-        show.submenu = showMenu
-        menu.addItem(show)
-        let columns = NSMenuItem(title: L10n.text("Columns"), action: nil, keyEquivalent: "")
+        menu.add(L10n.text("Show"), symbol: "eye", submenu: showMenu)
         let columnMenu = NSMenu()
         for column in FileColumn.allCases where column != .location || tab.isSearchActive || tab.isRecent {
             let item = columnMenu.add(column.title, checked: column == .name || !tab.columns.hidden.contains(column)) { tab.columns.toggle(column) }
             item.isEnabled = column != .name
         }
-        columns.submenu = columnMenu
-        menu.addItem(columns)
+        menu.add(L10n.text("Columns"), submenu: columnMenu)
         return menu
     }
 

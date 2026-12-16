@@ -162,8 +162,7 @@ struct SwiftUIViewTests {
     @Test func detailsPaneDescribesEmptySingleFolderAndMultipleFileSelections() async throws {
         let directory = try TestDirectory(), preferences = try TestPreferences()
         let file = try directory.file("note.txt", contents: "hi"), folder = try directory.folder("nested")
-        let tab = BrowserTab(url: directory.url, settings: AppSettings(defaults: preferences.defaults))
-        try await eventually { !tab.isLoading }
+        let tab = try await loadedTab(directory.url, settings: AppSettings(defaults: preferences.defaults))
         #expect(try texts(DetailsPane(tab: tab)).contains(L10n.text("Items")))
         tab.selection = [folder]
         #expect(try texts(DetailsPane(tab: tab)).contains("nested"))
@@ -185,7 +184,7 @@ struct SwiftUIViewTests {
         let view = DriveTile(drive: location, usage: usage, isSelected: true)
         let expected = L10n.format("%@ free of %@", DriveTile.format(usage.available), DriveTile.format(usage.total))
         #expect(try texts(view).contains(expected))
-        #expect(try view.inspect().find(ViewType.HStack.self).accessibilityValue().string() == expected)
+        #expect((try? view.inspect().find { try $0.accessibilityValue().string() == expected }) != nil)
     }
 
     @Test func transferRowShowsProgressSpeedAndCancellationState() throws {

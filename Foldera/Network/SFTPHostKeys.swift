@@ -75,24 +75,25 @@ final class SFTPHostKeys {
     }
 
     private static func askUser(_ check: Check, _ endpoint: RemoteEndpoint) -> Bool {
-        let alert = NSAlert()
         switch check {
         case .trusted:
             return true
         case .unknown(let fingerprint):
-            alert.messageText = L10n.format("Do you trust %@?", endpoint.host)
-            alert.informativeText = L10n.format("Foldera hasn’t connected to this server before. Its key fingerprint is:\n\n%@\n\nOnly continue if this matches the server you expect.", fingerprint)
-            alert.addButton(withTitle: L10n.text("Trust and Connect"))
-            alert.addButton(withTitle: L10n.text("Cancel"))
+            let alert = NSAlert(
+                L10n.format("Do you trust %@?", endpoint.host),
+                detail: L10n.format("Foldera hasn’t connected to this server before. Its key fingerprint is:\n\n%@\n\nOnly continue if this matches the server you expect.", fingerprint),
+                buttons: [L10n.text("Trust and Connect"), L10n.text("Cancel")]
+            )
+            return alert.runModal() == .alertFirstButtonReturn
         case .changed(let fingerprint):
+            let alert = NSAlert(
+                L10n.format("The identity of %@ has changed", endpoint.host),
+                detail: L10n.format("The server presented a different key than last time. Someone could be intercepting the connection, or the server was reinstalled. New fingerprint:\n\n%@", fingerprint),
+                buttons: [L10n.text("Cancel"), L10n.text("Trust New Key")]
+            )
             alert.alertStyle = .critical
-            alert.messageText = L10n.format("The identity of %@ has changed", endpoint.host)
-            alert.informativeText = L10n.format("The server presented a different key than last time. Someone could be intercepting the connection, or the server was reinstalled. New fingerprint:\n\n%@", fingerprint)
-            alert.addButton(withTitle: L10n.text("Cancel"))
-            alert.addButton(withTitle: L10n.text("Trust New Key"))
             return alert.runModal() == .alertSecondButtonReturn
         }
-        return alert.runModal() == .alertFirstButtonReturn
     }
 }
 

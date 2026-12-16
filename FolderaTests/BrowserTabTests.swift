@@ -12,15 +12,13 @@ struct BrowserTabTests {
         preferences = try TestPreferences()
     }
 
-    private func loadedTab(at url: URL? = nil) async throws -> BrowserTab {
-        let tab = BrowserTab(url: url ?? directory.url, settings: AppSettings(defaults: preferences.defaults))
-        try await eventually { !tab.isLoading }
+    private func openTab(at url: URL? = nil) async throws -> BrowserTab {
+        let tab = try await loadedTab(url ?? directory.url, settings: AppSettings(defaults: preferences.defaults))
         try #require(tab.loadError == nil)
         return tab
     }
 
     @Test func pagesWithoutFoldersDontTurnOffSearchingSubfoldersForGood() async throws {
-        let directory = try TestDirectory(), preferences = try TestPreferences()
         let tab = BrowserTab(url: directory.url, settings: AppSettings(defaults: preferences.defaults))
         #expect(tab.searchScope == .subfolders)
         tab.navigate(to: BrowserTab.thisMacURL)
@@ -33,12 +31,10 @@ struct BrowserTabTests {
     }
 
     @Test func hidingHiddenFilesDeselectsThem() async throws {
-        let directory = try TestDirectory(), preferences = try TestPreferences()
         let settings = AppSettings(defaults: preferences.defaults)
         settings.showHiddenFiles = true
         let shown = try directory.file("a.txt"), hidden = try directory.file(".b")
-        let tab = BrowserTab(url: directory.url, settings: settings)
-        try await eventually { !tab.isLoading }
+        let tab = try await loadedTab(directory.url, settings: settings)
         tab.selection = [shown, hidden]
         settings.showHiddenFiles = false
         #expect(tab.selection == [shown])
@@ -74,7 +70,7 @@ struct BrowserTabTests {
 
     @Test func goUpAndBackSelectTheChildFolder() async throws {
         let child = try directory.folder("child")
-        let tab = try await loadedTab(at: child)
+        let tab = try await openTab(at: child)
         tab.goUp()
         try await eventually { !tab.isLoading }
         #expect(tab.url == directory.url && tab.selection == [child])
@@ -102,7 +98,7 @@ struct BrowserTabTests {
         try directory.file("file10.txt")
         try directory.file("file2.txt")
         try directory.file("file1.txt")
-        let tab = try await loadedTab()
+        let tab = try await openTab()
         #expect(tab.visibleItems.map(\.name) == ["z-folder", "file1.txt", "file2.txt", "file10.txt"])
         tab.sort.ascending = false
         #expect(tab.visibleItems.map(\.name) == ["z-folder", "file10.txt", "file2.txt", "file1.txt"])
@@ -116,7 +112,7 @@ struct BrowserTabTests {
         for (url, seconds) in [(a, 3.0), (b, 1.0), (c, 2.0)] {
             try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: seconds)], ofItemAtPath: url.path)
         }
-        let tab = try await loadedTab()
+        let tab = try await openTab()
         tab.sort = SortOrder(field: .size)
         #expect(tab.visibleItems.map(\.name) == ["folder", "b.txt", "c.txt", "a.txt"])
         tab.sort.ascending = false
@@ -130,7 +126,7 @@ struct BrowserTabTests {
     /// A changed folder is sorted from the order already shown, and the selection is looked up by row.
     @Test func aChangedFolderStaysSortedAndKeepsItsSelectionInOrder() async throws {
         let c = try directory.file("c.txt"), a = try directory.file("a.txt"), e = try directory.file("e.txt")
-        let tab = try await loadedTab()
+        let tab = try await openTab()
         tab.selection = [e, a]
         #expect(tab.selectedItems.map(\.name) == ["a.txt", "e.txt"])
         try FileManager.default.removeItem(at: c)
@@ -149,7 +145,7 @@ struct BrowserTabTests {
 
     @Test func folderChangesRefreshWithoutShowingProgressOrLosingTheSelection() async throws {
         let a = try directory.file("a.txt")
-        let tab = try await loadedTab()
+        let tab = try await openTab()
         tab.selection = [a]
         try directory.file("b.txt")
         for _ in 0..<50 { tab.folderChanged() }
@@ -181,8 +177,7 @@ struct BrowserTabTests {
     @Test func hiddenFilteringAndSelectedItemsUseTheVisibleListing() async throws {
         let visible = try directory.file("visible.txt"), hidden = try directory.file(".hidden.txt")
         let settings = AppSettings(defaults: preferences.defaults)
-        let tab = BrowserTab(url: directory.url, settings: settings)
-        try await eventually { !tab.isLoading }
+        let tab = try await loadedTab(directory.url, settings: settings)
         tab.selection = [visible, hidden]
         #expect(Set(tab.items.map(\.url)) == [visible, hidden])
         #expect(tab.visibleItems.map(\.url) == [visible] && tab.selectedItems.map(\.url) == [visible])
@@ -193,7 +188,7 @@ struct BrowserTabTests {
 
     @Test func reloadPrunesDeletedSelectionsAndRecoversFromMissingDirectory() async throws {
         let file = try directory.file("note.txt")
-        let tab = try await loadedTab()
+        let tab = try await openTab()
         tab.selection = [file]
         try FileManager.default.removeItem(at: file)
         tab.reload()
@@ -223,7 +218,7 @@ struct BrowserTabTests {
     @Test func searchDebouncesReplacesOldQueryAndClearsOnNavigation() async throws {
         try directory.file("alpha.txt")
         try directory.file("nested/beta.txt")
-        let tab = try await loadedTab()
+        let tab = try await openTab()
         tab.searchText = "alpha"
         tab.searchText = "beta"
         try await eventually { !tab.isSearching }
@@ -240,14 +235,14 @@ struct BrowserTabTests {
     }
 
     @Test func directoryWatcherRefreshesNewFiles() async throws {
-        let tab = try await loadedTab()
+        let tab = try await openTab()
         try directory.file("arrived.txt")
         try await eventually(timeout: .seconds(10)) { tab.items.contains { $0.name == "arrived.txt" } }
     }
 
     @Test func recursiveSearchKeepsDescendantSelectionAfterRefreshAndRename() async throws {
         let file = try directory.file("nested/report.txt")
-        let tab = try await loadedTab()
+        let tab = try await openTab()
         tab.searchText = "report"
         try await eventually { !tab.isSearching }
         tab.selection = [file]
@@ -262,7 +257,7 @@ struct BrowserTabTests {
 
     @Test func reloadingDuringSearchKeepsResultsOnScreen() async throws {
         let file = try directory.file("nested/report.txt")
-        let tab = try await loadedTab()
+        let tab = try await openTab()
         tab.searchText = "report"
         try await eventually { !tab.isSearching && tab.visibleItems.map(\.url) == [file] }
         tab.reload()
@@ -294,7 +289,7 @@ struct BrowserTabTests {
 
     @Test func recursiveSearchWatchesNestedCreatesAndDeletes() async throws {
         try directory.folder("nested/deep")
-        let tab = try await loadedTab()
+        let tab = try await openTab()
         tab.searchText = "arrived"
         try await eventually { !tab.isSearching }
         let file = try directory.file("nested/deep/arrived.txt")
@@ -308,7 +303,7 @@ struct BrowserTabTests {
         let top = try directory.file("top.txt")
         try directory.file("nested/deep.txt")
         try directory.file("photo.png")
-        let tab = try await loadedTab()
+        let tab = try await openTab()
         tab.searchScope = .folder
         tab.searchFilters.kind = .documents
         try await eventually { !tab.isSearching }

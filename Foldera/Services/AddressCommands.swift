@@ -47,7 +47,7 @@ nonisolated enum AddressCommand {
         }
         if let bundleIDs = editors[name] {
             guard let app = bundleIDs.lazy.compactMap(NSWorkspace.shared.urlForApplication(withBundleIdentifier:)).first else {
-                fail(L10n.format("“%@” isn’t installed.", command))
+                FileTransfers.alert(L10n.format("“%@” isn’t installed.", command), detail: "")
                 return true
             }
             let target = arguments.isEmpty || arguments == "." ? folder : resolve(arguments, in: folder)
@@ -160,13 +160,5 @@ nonisolated enum AddressCommand {
     @MainActor
     private static func launch(_ app: URL) {
         NSWorkspace.shared.openApplication(at: app, configuration: NSWorkspace.OpenConfiguration(), completionHandler: presentFailure)
-    }
-
-    @MainActor
-    private static func fail(_ message: String) {
-        let alert = NSAlert()
-        alert.messageText = message
-        alert.alertStyle = .warning
-        alert.runModal()
     }
 }

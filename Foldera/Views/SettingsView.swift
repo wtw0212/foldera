@@ -46,16 +46,12 @@ struct GeneralSettings: View {
             }
             .pickerStyle(.radioGroup)
             Text(L10n.text("F2 always renames. ⌘↓ always opens."))
-                .font(.caption)
-                .fixedSize(horizontal: false, vertical: true)
-                .foregroundStyle(.secondary)
+                .footnote()
             Picker(L10n.text("Terminal:"), selection: $settings.terminalApp) {
                 ForEach(installedTerminals, id: \.id) { Text($0.name).tag($0.id) }
             }
             Text(L10n.text("Type “terminal” in the address bar to open it in the current folder, or a command (“git status”) to run it there."))
-                .font(.caption)
-                .fixedSize(horizontal: false, vertical: true)
-                .foregroundStyle(.secondary)
+                .footnote()
             LabeledContent(L10n.text("Updates:")) {
                 VStack(alignment: .leading) {
                     Toggle(L10n.text("Check for updates automatically"), isOn: $updater.automaticallyChecks)
@@ -100,9 +96,7 @@ struct CloudSettings: View {
                 }
             }
             Text(L10n.text("OneDrive, Google Drive, Dropbox and Box show up here by themselves once their app is set up. Add Folder shows any other synced or network folder in the navigation pane."))
-                .font(.caption)
-                .fixedSize(horizontal: false, vertical: true)
-                .foregroundStyle(.secondary)
+                .footnote()
             if !cloud.missingProviders.isEmpty {
                 LabeledContent(L10n.text("Get a cloud app:")) {
                     HStack {
@@ -165,20 +159,14 @@ struct AccessSettings: View {
                 .foregroundStyle(access.hasFullDiskAccess ? .green : .orange)
             }
             Text(L10n.text("With Full Disk Access, macOS stops asking for permission folder by folder."))
-                .font(.caption)
-                .fixedSize(horizontal: false, vertical: true)
-                .foregroundStyle(.secondary)
+                .footnote()
             if !access.hasFullDiskAccess {
                 Button(L10n.text("Open Privacy & Security Settings")) { access.openSettings() }
                 Text(L10n.text("macOS doesn't add apps to this list by itself. Drag Foldera (revealed in Finder) into the list, or click + and choose it, then turn it on. If it still says Not granted, quit and reopen Foldera — macOS applies the change on relaunch."))
-                    .font(.caption)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .foregroundStyle(.secondary)
+                    .footnote()
                 if access.isRunningOutsideApplications {
                     Text(L10n.format("Foldera is running from %@. Install it in Applications first (from the DMG) so the permission sticks to the copy you use.", access.appLocation))
-                        .font(.caption)
-                    .fixedSize(horizontal: false, vertical: true)
-                        .foregroundStyle(.orange)
+                        .footnote(.orange)
                 }
                 Toggle(L10n.text("Show the reminder bar in windows"), isOn: Binding(
                     get: { !access.isBannerDismissed },
@@ -186,5 +174,14 @@ struct AccessSettings: View {
                 ))
             }
         }
+    }
+}
+
+private extension Text {
+    /// An explanation below a setting, wrapped rather than cut.
+    func footnote(_ color: Color = .secondary) -> some View {
+        font(.caption)
+            .fixedSize(horizontal: false, vertical: true)
+            .foregroundStyle(color)
     }
 }

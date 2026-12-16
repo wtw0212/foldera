@@ -370,8 +370,7 @@ struct RandomizedTests {
         for name in ["b.txt", "a10.txt", "a2.txt", ".hidden", ".h2", "c.pdf"] { try directory.file(name, contents: name) }
         try directory.folder("Z"); try directory.folder("y/inner")
         let settings = AppSettings(defaults: preferences.defaults)
-        let tab = BrowserTab(url: directory.url, settings: settings)
-        try await eventually { !tab.isLoading }
+        let tab = try await loadedTab(directory.url, settings: settings)
         for _ in 0..<12 {
             switch Int.random(in: 0..<6, using: &random) {
             case 0: tab.selectAll()
@@ -503,8 +502,7 @@ struct RandomizedTests {
         #expect(try files(local.path("each")) == everything, "\(names)")
         #expect(errors.errors.isEmpty)
 
-        let tab = BrowserTab(url: endpoint.url(path: "/top"), settings: AppSettings(defaults: preferences.defaults))
-        try await eventually { !tab.isLoading }
+        let tab = try await loadedTab(endpoint.url(path: "/top"), settings: AppSettings(defaults: preferences.defaults))
         let chosen = tab.visibleItems.filter { _ in random.chance(50) }
         BrowserTab.confirmRemoteDelete = { _ in true }
         defer { BrowserTab.confirmRemoteDelete = { _ in false } }

@@ -103,14 +103,11 @@ extension BrowserTab {
     }
 
     private static func askToDeleteRemotely(_ names: [String]) -> Bool {
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = names.count == 1
-            ? L10n.format("Permanently delete “%@”?", names[0])
-            : L10n.format("Permanently delete %lld items?", names.count)
-        alert.informativeText = L10n.text("Items on a server can’t be moved to the Trash. This can’t be undone.")
-        alert.addButton(withTitle: L10n.text("Delete"))
-        alert.addButton(withTitle: L10n.text("Cancel"))
+        let alert = NSAlert(
+            names.count == 1 ? L10n.format("Permanently delete “%@”?", names[0]) : L10n.format("Permanently delete %lld items?", names.count),
+            detail: L10n.text("Items on a server can’t be moved to the Trash. This can’t be undone."),
+            buttons: [L10n.text("Delete"), L10n.text("Cancel")]
+        )
         return alert.runModal() == .alertFirstButtonReturn
     }
 }

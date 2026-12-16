@@ -169,11 +169,7 @@ private struct AddressBar: View {
     }
 
     private func notFound(_ input: String) {
-        let alert = NSAlert()
-        alert.messageText = L10n.format("Foldera can’t find “%@”.", input)
-        alert.informativeText = L10n.text("Check the spelling and try again.")
-        alert.alertStyle = .warning
-        alert.runModal()
+        FileTransfers.alert(L10n.format("Foldera can’t find “%@”.", input), detail: L10n.text("Check the spelling and try again."))
     }
 
     private func cancel() {

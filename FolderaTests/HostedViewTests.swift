@@ -47,8 +47,7 @@ struct HostedViewTests {
     @Test func iconViewsCreateItemsSyncSelectionAndNavigateFolders() async throws {
         let directory = try TestDirectory()
         let folder = try directory.folder("nested"), text = try directory.file("note.txt")
-        let tab = BrowserTab(url: directory.url)
-        try await eventually { !tab.isLoading }
+        let tab = try await loadedTab(directory.url)
         var background: URL?
         let host = TestHost(grid(tab, mode: .largeIcons) { background = $0 })
         try await eventually { host.descendants(FileCollectionView.self).first?.numberOfItems(inSection: 0) == 2 }
@@ -82,8 +81,7 @@ struct HostedViewTests {
     @Test func detailsViewAddsAndRemovesSearchColumnAndSynchronizesSort() async throws {
         let directory = try TestDirectory()
         try directory.file("note.txt"); try directory.folder("nested")
-        let tab = BrowserTab(url: directory.url)
-        try await eventually { !tab.isLoading }
+        let tab = try await loadedTab(directory.url)
         let host = TestHost(list(tab))
         try await eventually { host.descendants(FileTableView.self).first?.numberOfRows == 2 }
         let table = try #require(host.descendants(FileTableView.self).first)
@@ -115,8 +113,7 @@ struct HostedViewTests {
     @Test func hidingTheLastColumnKeepsRowsClickable() async throws {
         let directory = try TestDirectory(), preferences = try TestPreferences()
         try directory.file("note.txt")
-        let tab = BrowserTab(url: directory.url, settings: AppSettings(defaults: preferences.defaults))
-        try await eventually { !tab.isLoading }
+        let tab = try await loadedTab(directory.url, settings: AppSettings(defaults: preferences.defaults))
         tab.columns.toggle(.size)
         let host = TestHost(list(tab))
         try await eventually { host.descendants(FileTableView.self).first?.numberOfRows == 1 }
@@ -131,8 +128,7 @@ struct HostedViewTests {
     func aFolderChangingDuringARenameShowsUpOnceTheRenameEnds(icons: Bool) async throws {
         let directory = try TestDirectory()
         let a = try directory.file("a.txt"), b = try directory.file("b.txt"), c = try directory.file("c.txt")
-        let tab = BrowserTab(url: directory.url)
-        try await eventually { !tab.isLoading }
+        let tab = try await loadedTab(directory.url)
         tab.selection = [c]
         let content = { icons ? AnyView(self.grid(tab, mode: .largeIcons)) : AnyView(self.list(tab)) }
         let host = TestHost(content())
@@ -171,8 +167,7 @@ struct HostedViewTests {
         let directory = try TestDirectory()
         let folder = try directory.folder("folder"), file = try directory.file("folder/a.txt")
         for name in ["x.txt", "y.txt"] { try directory.file(name) }
-        let tab = BrowserTab(url: folder)
-        try await eventually { !tab.isLoading }
+        let tab = try await loadedTab(folder)
         let content = { icons ? AnyView(self.grid(tab, mode: .largeIcons)) : AnyView(self.list(tab)) }
         let host = TestHost(content())
         let shown = {
@@ -198,8 +193,7 @@ struct HostedViewTests {
         let directory = try TestDirectory(), preferences = try TestPreferences()
         let file = try directory.file("note.txt")
         let settings = AppSettings(defaults: preferences.defaults)
-        let tab = BrowserTab(url: directory.url, settings: settings)
-        try await eventually { !tab.isLoading }
+        let tab = try await loadedTab(directory.url, settings: settings)
         let host = TestHost(list(tab))
         try await eventually { host.descendants(FileTableView.self).first?.numberOfRows == 1 }
         let table = try #require(host.descendants(FileTableView.self).first)

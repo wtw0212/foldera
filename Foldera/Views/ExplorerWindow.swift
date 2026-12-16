@@ -177,12 +177,7 @@ private struct FilePane: View {
             if tab.isNetwork {
                 NetworkView(model: model, tab: tab, onFocus: onFocus)
             } else if tab.isThisMac {
-                ThisMacView(
-                    tab: tab,
-                    openInNewTab: { model.newTab(url: $0) },
-                    openInBackgroundTab: { model.newTab(url: $0, activate: false) },
-                    onFocus: onFocus
-                )
+                ThisMacView(model: model, tab: tab, onFocus: onFocus)
             } else if tab.viewMode == .details {
                 FileListView(content: content(onFocus: onFocus), sort: tab.sort, rowHeight: settings.rowHeight, isSearchResults: tab.isSearchActive || tab.isRecent)
             } else {
@@ -253,14 +248,7 @@ struct VolumeEjectionBar: View {
                     Text(L10n.format("“%@” has been ejected. You can safely remove the device.", name))
                         .accessibilityIdentifier("safe-to-remove")
                     Spacer()
-                    Button {
-                        volumes.dismissEjectionNotice()
-                    } label: {
-                        Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
-                    }
-                    .buttonStyle(SubtleButtonStyle(padding: EdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4)))
-                    .accessibilityLabel(L10n.text("Dismiss"))
-                    .hint(L10n.text("Dismiss"))
+                    CloseButton(help: L10n.text("Dismiss")) { volumes.dismissEjectionNotice() }
                 }
             }
         }
@@ -287,13 +275,7 @@ private struct FullDiskAccessBar: View {
             Button(L10n.text("Open Settings")) { access.openSettings() }
                 .buttonStyle(SubtleButtonStyle())
                 .foregroundStyle(Theme.accent.swiftUI)
-            Button {
-                access.isBannerDismissed = true
-            } label: {
-                Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
-            }
-            .buttonStyle(SubtleButtonStyle(padding: EdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4)))
-            .hint(L10n.text("Don't show again"))
+            CloseButton(help: L10n.text("Don't show again")) { access.isBannerDismissed = true }
         }
         .font(Theme.font)
         .padding(.horizontal, 12)

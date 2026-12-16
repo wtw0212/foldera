@@ -56,6 +56,21 @@ struct IconButton: View {
     }
 }
 
+/// The small "x" that dismisses a bar or cancels a transfer.
+struct CloseButton: View {
+    let help: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
+        }
+        .buttonStyle(SubtleButtonStyle(padding: EdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4)))
+        .accessibilityLabel(help)
+        .hint(help)
+    }
+}
+
 struct VerticalSeparator: View {
     var body: some View {
         Rectangle()
@@ -111,6 +126,15 @@ extension NSMenu {
         let item = ClosureMenuItem(title, image: image, handler: handler)
         item.state = checked ? .on : .off
         if !enabled { item.action = nil } // menus auto-enable items, so drop the action to disable
+        addItem(item)
+        return item
+    }
+
+    @discardableResult
+    func add(_ title: String, symbol: String? = nil, submenu: NSMenu) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.image = symbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }
+        item.submenu = submenu
         addItem(item)
         return item
     }

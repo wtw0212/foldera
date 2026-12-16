@@ -263,11 +263,7 @@ final class FileTransfers {
     }
 
     static func alert(_ message: String, detail: String) {
-        let alert = NSAlert()
-        alert.messageText = message
-        alert.informativeText = detail
-        alert.alertStyle = .warning
-        alert.runModal()
+        NSAlert(message, detail: detail).runModal()
     }
 }
 
@@ -288,14 +284,12 @@ final class ConflictResolver {
 
     func resolve(name: String, remaining: Int) -> Choice {
         if let remembered { return remembered }
-        let alert = NSAlert()
-        alert.messageText = L10n.format("The destination already has an item named “%@”", name)
-        alert.informativeText = L10n.format(kind == .copy ? "Copying to %@. " : "Moving to %@. ", BrowserTab.displayName(of: destination))
-            + L10n.text(destination.isRemote ? "Replacing permanently deletes the existing item on the server." : "Replacing moves the existing item to the Trash.")
-        alert.addButton(withTitle: L10n.text("Replace"))
-        alert.addButton(withTitle: L10n.text("Keep Both"))
-        alert.addButton(withTitle: L10n.text("Skip"))
-        alert.addButton(withTitle: L10n.text("Cancel"))
+        let alert = NSAlert(
+            L10n.format("The destination already has an item named “%@”", name),
+            detail: L10n.format(kind == .copy ? "Copying to %@. " : "Moving to %@. ", BrowserTab.displayName(of: destination))
+                + L10n.text(destination.isRemote ? "Replacing permanently deletes the existing item on the server." : "Replacing moves the existing item to the Trash."),
+            buttons: [L10n.text("Replace"), L10n.text("Keep Both"), L10n.text("Skip"), L10n.text("Cancel")]
+        )
         if remaining > 1 {
             alert.showsSuppressionButton = true
             alert.suppressionButton?.title = L10n.text("Do this for all conflicts")

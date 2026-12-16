@@ -2,42 +2,29 @@ import SwiftUI
 
 /// "This Mac": every drive with a usage bar and free space, like Explorer's This PC.
 struct ThisMacView: View {
+    let model: ExplorerWindowModel
     let tab: BrowserTab
-    let openInNewTab: (URL) -> Void
-    let openInBackgroundTab: (URL) -> Void
     var onFocus: () -> Void = {}
 
     @State private var volumes = VolumeMonitor.shared
     @State private var usage: [URL: DriveUsage] = [:]
-    @State private var selected: URL?
+    /// The selected drive's path.
+    @State private var selected: String?
     @FocusState private var isFocused: Bool
 
     private var local: [Location] { volumes.volumes.filter { usage[$0.url]?.isNetwork != true } }
     private var network: [Location] { volumes.volumes.filter { usage[$0.url]?.isNetwork == true } }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                group(L10n.text("Devices and drives"), local)
-                if !network.isEmpty {
-                    group(L10n.text("Network locations"), network)
-                }
+        TilePage(tab: tab, onFocus: onFocus, selected: $selected, isFocused: $isFocused) {
+            section(L10n.text("Devices and drives"), local)
+            if !network.isEmpty {
+                section(L10n.text("Network locations"), network)
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 16)
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(Theme.content.swiftUI)
-        .contentShape(Rectangle())
-        .onTapGesture { selected = nil; isFocused = true }
-        .focusable()
-        .focusEffectDisabled()
-        .focused($isFocused)
-        .onChange(of: isFocused) { _, focused in if focused { onFocus() } }
-        .onChange(of: tab.focusListToken) { isFocused = true }
         .onKeyPress(.return) {
             guard let selected else { return .ignored }
-            tab.navigate(to: selected)
+            tab.navigate(to: URL(fileURLWithPath: selected))
             return .handled
         }
         // Free space changes as files are written; refresh while the page is open.
@@ -50,35 +37,33 @@ struct ThisMacView: View {
         }
     }
 
-    private func group(_ title: String, _ drives: [Location]) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("\(title) (\(drives.count))")
-                .font(Theme.font.weight(.semibold))
-                .foregroundStyle(Theme.text.swiftUI)
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 250, maximum: 320), spacing: 8, alignment: .leading)], alignment: .leading, spacing: 8) {
-                ForEach(drives) { drive in
-                    DriveTile(drive: drive, usage: usage[drive.url], isSelected: selected == drive.url)
-                        .onTapGesture(count: 2) { tab.navigate(to: drive.url) }
-                        .simultaneousGesture(TapGesture().onEnded { selected = drive.url; isFocused = true })
-                        .onMiddleClick { openInBackgroundTab(drive.url) }
-                        .contextMenu { menu(drive) }
-                        .folderDropTarget(drive.url)
-                        .hint(drive.url.path)
-                }
-            }
+    private func section(_ title: String, _ drives: [Location]) -> some View {
+        TileSection(title: title, items: drives) { drive in
+            DriveTile(drive: drive, usage: usage[drive.url], isSelected: selected == drive.url.path)
+                .tileClicks(drive.url.path, selected: $selected, isFocused: $isFocused) { tab.navigate(to: drive.url) }
+                .driveActions(drive, model: model, tab: tab, volumes: volumes, offersFinder: true)
         }
     }
+}
 
-    @ViewBuilder
-    private func menu(_ drive: Location) -> some View {
-        Button(L10n.text("Open")) { tab.navigate(to: drive.url) }
-        Button(L10n.text("Open in new tab")) { openInNewTab(drive.url) }
-        Button(L10n.text("Show in Finder")) { NSWorkspace.shared.open(drive.url) }
-        if drive.url.path != "/" {
-            Divider()
-            Button(L10n.text(volumes.isEjecting(drive) ? "Ejecting…" : "Eject")) { volumes.eject(drive) }
-                .disabled(volumes.isEjecting(drive))
-        }
+extension View {
+    /// A drive tile's middle click, context menu, dropped files and hint.
+    func driveActions(_ drive: Location, model: ExplorerWindowModel, tab: BrowserTab, volumes: VolumeMonitor, offersFinder: Bool) -> some View {
+        onMiddleClick { model.newTab(url: drive.url, activate: false) }
+            .contextMenu {
+                Button(L10n.text("Open")) { tab.navigate(to: drive.url) }
+                Button(L10n.text("Open in new tab")) { model.newTab(url: drive.url) }
+                if offersFinder {
+                    Button(L10n.text("Show in Finder")) { NSWorkspace.shared.open(drive.url) }
+                }
+                if drive.url.path != "/" {
+                    Divider()
+                    Button(L10n.text(volumes.isEjecting(drive) ? "Ejecting…" : "Eject")) { volumes.eject(drive) }
+                        .disabled(volumes.isEjecting(drive))
+                }
+            }
+            .folderDropTarget(drive.url)
+            .hint(drive.url.path)
     }
 }
 
@@ -112,40 +97,22 @@ struct DriveTile: View {
     let drive: Location
     let usage: DriveUsage?
     let isSelected: Bool
-    @State private var isHovered = false
+
+    private var freeSpace: String? {
+        usage.map { L10n.format("%@ free of %@", Self.format($0.available), Self.format($0.total)) }
+    }
 
     var body: some View {
-        HStack(spacing: 10) {
-            Image(nsImage: FileIcons.icon(forPath: drive.url))
-                .resizable()
-                .frame(width: 48, height: 48)
-            VStack(alignment: .leading, spacing: 5) {
-                Text(drive.title)
-                    .font(Theme.font)
-                    .foregroundStyle(Theme.text.swiftUI)
-                    .lineLimit(1)
-                if let usage {
-                    UsageBar(fraction: usage.fractionUsed)
-                    Text(L10n.format("%@ free of %@", Self.format(usage.available), Self.format(usage.total)))
-                        .font(.system(size: 11))
-                        .foregroundStyle(Theme.secondaryText.swiftUI)
-                        .lineLimit(1)
-                } else {
-                    UsageBar(fraction: 0).opacity(0.4)
-                    Text(" ").font(.system(size: 11))
-                }
-            }
+        Tile(icon: FileIcons.icon(forPath: drive.url), iconSize: 48, title: drive.title, isSelected: isSelected, spacing: 5) {
+            // Until the capacity is known, a faded bar and an empty line keep the tile's height.
+            UsageBar(fraction: usage?.fractionUsed ?? 0)
+                .opacity(usage == nil ? 0.4 : 1)
+            Text(freeSpace ?? " ")
+                .font(.system(size: 11))
+                .foregroundStyle(Theme.secondaryText.swiftUI)
+                .lineLimit(1)
         }
-        .padding(8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 4)
-                .fill(isSelected ? Theme.selection.swiftUI : isHovered ? Theme.subtleHover.swiftUI : .clear)
-        )
-        .contentShape(Rectangle())
-        .onHover { isHovered = $0 }
-        .accessibilityElement(children: .combine)
-        .accessibilityValue(usage.map { L10n.format("%@ free of %@", Self.format($0.available), Self.format($0.total)) } ?? "")
+        .accessibilityValue(freeSpace ?? "")
     }
 
     /// Same units as Finder (1 GB = 1,000,000,000 bytes).
