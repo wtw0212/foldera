@@ -26,7 +26,8 @@ nonisolated struct RemoteEndpoint: Hashable, Sendable, Codable {
     func url(path: String) -> URL {
         var components = URLComponents()
         components.scheme = "sftp"
-        components.user = username
+        // Encoded here because macOS 26 leaves a ":" in `user` as it is, which makes the rest of the name a password.
+        components.percentEncodedUser = username.addingPercentEncoding(withAllowedCharacters: .urlUserAllowed)
         components.host = bracketedHost
         if port != Self.defaultPort { components.port = port }
         components.path = RemotePath.normalize(path)
