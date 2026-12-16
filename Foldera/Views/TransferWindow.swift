@@ -84,15 +84,8 @@ struct TransferRow: View {
                 Text(transfer.isPreparing ? L10n.text("Preparing…") : L10n.format("%lld%% complete", Int(transfer.fraction * 100)))
                     .font(.system(size: 16, weight: .semibold))
                 Spacer()
-                Button {
-                    transfer.cancel()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .semibold))
-                }
-                .buttonStyle(SubtleButtonStyle(padding: EdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4)))
-                .hint(L10n.text("Cancel"))
-                .disabled(transfer.isCancelled)
+                CloseButton(help: L10n.text("Cancel")) { transfer.cancel() }
+                    .disabled(transfer.isCancelled)
             }
             if transfer.isPreparing {
                 ProgressView().progressViewStyle(.linear)

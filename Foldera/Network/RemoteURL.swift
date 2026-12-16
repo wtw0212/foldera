@@ -26,7 +26,8 @@ nonisolated struct RemoteEndpoint: Hashable, Sendable, Codable {
     func url(path: String) -> URL {
         var components = URLComponents()
         components.scheme = "sftp"
-        components.user = username
+        // Encoded here because macOS 26 leaves a ":" in `user` as it is, which makes the rest of the name a password.
+        components.percentEncodedUser = username.addingPercentEncoding(withAllowedCharacters: .urlUserAllowed)
         components.host = bracketedHost
         if port != Self.defaultPort { components.port = port }
         components.path = RemotePath.normalize(path)
@@ -54,8 +55,9 @@ nonisolated struct RemoteEndpoint: Hashable, Sendable, Codable {
 /// (tilde expansion, /private prefixes) and must not touch remote ones.
 nonisolated enum RemotePath {
     static func normalize(_ path: String) -> String {
+        if path.isNormalPath { return path } // most are, and looking is far quicker than putting it together again
         var parts: [Substring] = []
-        for part in path.split(separator: "/", omittingEmptySubsequences: true) {
+        for part in path.pathParts {
             switch part {
             case ".": continue
             case "..": _ = parts.popLast()
@@ -70,17 +72,19 @@ nonisolated enum RemotePath {
     }
 
     static func parent(of path: String) -> String {
-        normalize(path + "/..")
+        let parent = normalize(path).parentPath
+        return parent.isEmpty ? "/" : parent
     }
 
     static func name(of path: String) -> String {
-        normalize(path).split(separator: "/").last.map(String.init) ?? "/"
+        let name = normalize(path).lastPathPart
+        return name.isEmpty ? "/" : name
     }
 
     /// True when `path` is `ancestor` or inside it.
     static func isWithin(_ path: String, _ ancestor: String) -> Bool {
         let path = normalize(path), ancestor = normalize(ancestor)
-        return ancestor == "/" || path == ancestor || path.hasPrefix(ancestor + "/")
+        return ancestor == "/" || (path + "/").utf8.starts(with: (ancestor + "/").utf8)
     }
 }
 

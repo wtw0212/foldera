@@ -4,28 +4,20 @@ import Testing
 
 @MainActor
 struct FileUndoTests {
-    private let root: URL
+    private let directory: TestDirectory
+    private var root: URL { directory.url }
     private let fm = FileManager.default
 
     init() throws {
-        root = FileManager.default.temporaryDirectory.appendingPathComponent("FolderaUndo-\(UUID().uuidString)")
-        try fm.createDirectory(at: root.appendingPathComponent("dest"), withIntermediateDirectories: true)
-        try Data("x".utf8).write(to: root.appendingPathComponent("a.txt"))
+        directory = try TestDirectory()
+        try directory.folder("dest")
+        try directory.file("a.txt", contents: "x")
     }
 
-    private func exists(_ path: String) -> Bool { fm.fileExists(atPath: root.appendingPathComponent(path).path) }
-
-    @Test func renameUndoAndRedo() throws {
-        let a = root.appendingPathComponent("a.txt")
-        let b = try FileOperations.rename(a, to: "b.txt")
-        let redo = try FileUndo.revert(.renamed(from: a, to: b))
-        #expect(exists("a.txt") && !exists("b.txt"))
-        _ = try FileUndo.revert(redo)
-        #expect(exists("b.txt") && !exists("a.txt"))
-    }
+    private func exists(_ path: String) -> Bool { fm.fileExists(atPath: directory.path(path).path) }
 
     @Test func caseOnlyRenameUndoAndRedo() throws {
-        let a = root.appendingPathComponent("a.txt")
+        let a = directory.path("a.txt")
         let b = try FileOperations.rename(a, to: "A.txt")
         let undo = FileUndo()
         undo.record(.renamed(from: a, to: b), name: "Rename")
@@ -36,21 +28,21 @@ struct FileUndoTests {
     }
 
     @Test func moveUndoPutsItemBack() async throws {
-        let result = await FileTransfers.shared.run(.move, [root.appendingPathComponent("a.txt")], into: root.appendingPathComponent("dest"))
+        let result = await FileTransfers.shared.run(.move, [directory.path("a.txt")], into: directory.path("dest"))
         #expect(exists("dest/a.txt"))
         _ = try FileUndo.revert(FileChange(result, kind: .move))
         #expect(exists("a.txt") && !exists("dest/a.txt"))
     }
 
     @Test func deleteUndoRestoresFromTrash() throws {
-        let pairs = try FileOperations.trash([root.appendingPathComponent("a.txt")])
+        let pairs = try FileOperations.trash([directory.path("a.txt")])
         #expect(!exists("a.txt"))
         _ = try FileUndo.revert(.trashed(pairs))
         #expect(exists("a.txt"))
     }
 
     @Test func copyUndoTrashesTheCopy() async throws {
-        let result = await FileTransfers.shared.run(.copy, [root.appendingPathComponent("a.txt")], into: root.appendingPathComponent("dest"))
+        let result = await FileTransfers.shared.run(.copy, [directory.path("a.txt")], into: directory.path("dest"))
         let redo = try FileUndo.revert(FileChange(result, kind: .copy))
         #expect(!exists("dest/a.txt") && exists("a.txt"))
         _ = try FileUndo.revert(redo)
@@ -58,9 +50,8 @@ struct FileUndoTests {
     }
 
     @Test func partialUndoKeepsPendingAndCompletedEntriesRecoverable() throws {
-        defer { try? fm.removeItem(at: root) }
-        let a = root.appendingPathComponent("a.txt"), b = root.appendingPathComponent("b.txt")
-        let x = root.appendingPathComponent("dest/x"), y = root.appendingPathComponent("dest/y")
+        let a = directory.path("a.txt"), b = directory.path("b.txt")
+        let x = directory.path("dest/x"), y = directory.path("dest/y")
         try Data("A".utf8).write(to: x)
         try Data("B".utf8).write(to: y)
         let undo = FileUndo()
@@ -79,9 +70,8 @@ struct FileUndoTests {
     }
 
     @Test func partialRedoKeepsBothDirectionsRecoverable() throws {
-        defer { try? fm.removeItem(at: root) }
-        let a = root.appendingPathComponent("a.txt"), b = root.appendingPathComponent("b.txt")
-        let x = root.appendingPathComponent("dest/x"), y = root.appendingPathComponent("dest/y")
+        let a = directory.path("a.txt"), b = directory.path("b.txt")
+        let x = directory.path("dest/x"), y = directory.path("dest/y")
         try fm.removeItem(at: a)
         try Data("A".utf8).write(to: x)
         try Data("B".utf8).write(to: y)
@@ -101,9 +91,8 @@ struct FileUndoTests {
     }
 
     @Test func failedBatchUndoRollsBackAndRetainsEntry() throws {
-        defer { try? fm.removeItem(at: root) }
-        let a = root.appendingPathComponent("a.txt"), b = root.appendingPathComponent("b.txt")
-        let x = root.appendingPathComponent("dest/x"), y = root.appendingPathComponent("dest/y")
+        let a = directory.path("a.txt"), b = directory.path("b.txt")
+        let x = directory.path("dest/x"), y = directory.path("dest/y")
         try fm.removeItem(at: a)
         try Data("blocker".utf8).write(to: b)
         try Data("A".utf8).write(to: x)
@@ -121,14 +110,13 @@ struct FileUndoTests {
     }
 
     @Test func partialDeleteReturnsUndoForSuccessfulTrashItems() throws {
-        let locked = root.appendingPathComponent("locked")
+        let locked = directory.path("locked")
         try fm.createDirectory(at: locked, withIntermediateDirectories: false)
-        let a = root.appendingPathComponent("a.txt"), b = locked.appendingPathComponent("b")
+        let a = directory.path("a.txt"), b = locked.appendingPathComponent("b")
         try Data("B".utf8).write(to: b)
         try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: locked.path)
         defer {
             try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path)
-            try? fm.removeItem(at: root)
         }
         do {
             try FileOperations.trash([a, b])

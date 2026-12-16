@@ -9,20 +9,7 @@ struct InstallerDiskTests {
     /// AppKit must keep processing volume notifications while a disk tool waits for them.
     @discardableResult
     private func run(_ executable: String, _ arguments: [String]) async throws -> Data {
-        try await Task.detached {
-            let process = Process(), output = Pipe()
-            process.executableURL = URL(fileURLWithPath: executable)
-            process.arguments = arguments
-            process.standardOutput = output
-            process.standardError = output
-            try process.run()
-            let data = output.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0 else {
-                throw NSError(domain: "InstallerDiskTests", code: Int(process.terminationStatus), userInfo: [NSLocalizedDescriptionKey: String(decoding: data, as: UTF8.self)])
-            }
-            return data
-        }.value
+        try await Task.detached { try Data(runTool(executable, arguments).utf8) }.value
     }
 
     /// Uses the actual packaging marker writer and a disposable read-only disk image.

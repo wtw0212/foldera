@@ -31,23 +31,23 @@ private final class TestHost<Content: View> {
 @Suite(.serialized)
 @MainActor
 struct HostedViewTests {
+    private func content(_ tab: BrowserTab, background: @escaping (URL) -> Void = { _ in }) -> FileViewContent {
+        FileViewContent(tab: tab, items: tab.visibleItems, selection: tab.selection, showExtensions: true, cutURLs: [],
+            renameRequest: tab.renameRequest, focusToken: tab.focusListToken, openInNewTab: { _ in }, openInBackgroundTab: background)
+    }
+
     private func grid(_ tab: BrowserTab, mode: ViewMode, background: @escaping (URL) -> Void = { _ in }) -> FileGridView {
-        FileGridView(tab: tab, mode: mode, items: tab.visibleItems, selection: tab.selection,
-            showExtensions: true, cutURLs: [], renameRequest: tab.renameRequest, focusToken: tab.focusListToken,
-            openInNewTab: { _ in }, openInBackgroundTab: background)
+        FileGridView(content: content(tab, background: background), mode: mode)
     }
 
     private func list(_ tab: BrowserTab, search: Bool = false) -> FileListView {
-        FileListView(tab: tab, items: tab.visibleItems, selection: tab.selection, sort: tab.sort,
-            showExtensions: true, rowHeight: 30, cutURLs: [], renameRequest: tab.renameRequest,
-            focusToken: tab.focusListToken, isSearchResults: search, openInNewTab: { _ in }, openInBackgroundTab: { _ in })
+        FileListView(content: content(tab), sort: tab.sort, rowHeight: 30, isSearchResults: search)
     }
 
     @Test func iconViewsCreateItemsSyncSelectionAndNavigateFolders() async throws {
         let directory = try TestDirectory()
         let folder = try directory.folder("nested"), text = try directory.file("note.txt")
-        let tab = BrowserTab(url: directory.url)
-        try await eventually { !tab.isLoading }
+        let tab = try await loadedTab(directory.url)
         var background: URL?
         let host = TestHost(grid(tab, mode: .largeIcons) { background = $0 })
         try await eventually { host.descendants(FileCollectionView.self).first?.numberOfItems(inSection: 0) == 2 }
@@ -69,9 +69,9 @@ struct HostedViewTests {
         coordinator.openInBackgroundTab(index: folderIndex)
         #expect(background == folder)
         #expect(coordinator.contextMenu(forRow: -1) != nil && coordinator.contextMenu(forRow: index) != nil)
-        coordinator.open(at: coordinator.items.count)
+        coordinator.open(row: coordinator.items.count)
         #expect(tab.url == directory.url)
-        coordinator.open(at: folderIndex)
+        coordinator.open(row: folderIndex)
         #expect(tab.url == folder)
         collection.selectionIndexPaths = []
         coordinator.collectionView(collection, didDeselectItemsAt: [])
@@ -81,8 +81,7 @@ struct HostedViewTests {
     @Test func detailsViewAddsAndRemovesSearchColumnAndSynchronizesSort() async throws {
         let directory = try TestDirectory()
         try directory.file("note.txt"); try directory.folder("nested")
-        let tab = BrowserTab(url: directory.url)
-        try await eventually { !tab.isLoading }
+        let tab = try await loadedTab(directory.url)
         let host = TestHost(list(tab))
         try await eventually { host.descendants(FileTableView.self).first?.numberOfRows == 2 }
         let table = try #require(host.descendants(FileTableView.self).first)
@@ -108,21 +107,87 @@ struct HostedViewTests {
         host.view.rootView = list(tab)
         host.view.layoutSubtreeIfNeeded()
         try await eventually { table.numberOfColumns == 4 }
-        #expect(table.rowInColumns(at: NSPoint(x: table.columnsMaxX + 1, y: 10)) == -1)
+        #expect(table.itemRow(at: NSPoint(x: table.columnsMaxX + 1, y: 10)) == nil)
     }
 
     @Test func hidingTheLastColumnKeepsRowsClickable() async throws {
         let directory = try TestDirectory(), preferences = try TestPreferences()
         try directory.file("note.txt")
-        let tab = BrowserTab(url: directory.url, settings: AppSettings(defaults: preferences.defaults))
-        try await eventually { !tab.isLoading }
+        let tab = try await loadedTab(directory.url, settings: AppSettings(defaults: preferences.defaults))
         tab.columns.toggle(.size)
         let host = TestHost(list(tab))
         try await eventually { host.descendants(FileTableView.self).first?.numberOfRows == 1 }
         let table = try #require(host.descendants(FileTableView.self).first)
         #expect(table.tableColumns.last?.isHidden == true)
-        #expect(table.rowInColumns(at: NSPoint(x: 20, y: 10)) == 0)
-        #expect(table.rowInColumns(at: NSPoint(x: table.columnsMaxX + 1, y: 10)) == -1)
+        #expect(table.itemRow(at: NSPoint(x: 20, y: 10)) == 0)
+        #expect(table.itemRow(at: NSPoint(x: table.columnsMaxX + 1, y: 10)) == nil)
+    }
+
+    private func itemsView(in host: TestHost<AnyView>, icons: Bool) -> (any FileItemsView)? {
+        icons ? host.descendants(FileCollectionView.self).first : host.descendants(FileTableView.self).first
+    }
+
+    private func mouseEvent(_ type: NSEvent.EventType, at point: NSPoint, in view: NSView) throws -> NSEvent {
+        try #require(NSEvent.mouseEvent(
+            with: type, location: view.convert(point, to: nil), modifierFlags: [], timestamp: 0,
+            windowNumber: view.window?.windowNumber ?? 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 0
+        ))
+    }
+
+    @Test(arguments: [false, true])
+    func onlyTheItemUnderThePointerIsHighlighted(icons: Bool) async throws {
+        let directory = try TestDirectory()
+        for name in ["a.txt", "b.txt"] { try directory.file(name) }
+        let tab = try await loadedTab(directory.url)
+        let host = TestHost(icons ? AnyView(grid(tab, mode: .largeIcons)) : AnyView(list(tab)))
+        try await eventually { itemsView(in: host, icons: icons)?.nameCell(row: 1) != nil }
+        let view = try #require(itemsView(in: host, icons: icons))
+        func highlighted() -> [Int] {
+            (0..<2).filter { row in
+                if let table = view as? FileTableView { return (table.rowView(atRow: row, makeIfNecessary: false) as? FileRowView)?.isHovered == true }
+                return (view.nameCell(row: row) as? FileGridCell)?.isHovered == true
+            }
+        }
+        for row in [0, 1] {
+            let frame = view.itemFrame(row: row)
+            view.hover.mouseMoved(with: try mouseEvent(.mouseMoved, at: NSPoint(x: frame.minX + 20, y: frame.midY), in: view))
+            #expect(highlighted() == [row] && view.hover.row == row)
+        }
+        view.hover.mouseExited(with: try mouseEvent(.mouseMoved, at: .zero, in: view))
+        #expect(highlighted().isEmpty && view.trackingAreas.filter { $0.owner === view.hover }.count == 1)
+    }
+
+    /// Share in the context menu uses the row it was opened on, and the folder can lose items while the menu is open.
+    @Test(arguments: [false, true])
+    func rowsThatAreGoneHaveNoFrame(icons: Bool) async throws {
+        let directory = try TestDirectory()
+        try directory.file("a.txt")
+        let tab = try await loadedTab(directory.url)
+        let host = TestHost(icons ? AnyView(grid(tab, mode: .largeIcons)) : AnyView(list(tab)))
+        try await eventually { itemsView(in: host, icons: icons)?.nameCell(row: 0) != nil }
+        let view = try #require(itemsView(in: host, icons: icons))
+        #expect(view.itemFrame(row: 0) != .zero)
+        #expect(view.itemFrame(row: -1) == .zero && view.itemFrame(row: 1) == .zero)
+    }
+
+    /// The second slow click on a name renames it, unless the selection has changed before the rename starts.
+    @Test(arguments: [false, true], [false, true])
+    func slowClicksOnANameRenameIt(icons: Bool, selectingAnother: Bool) async throws {
+        let directory = try TestDirectory(), first = try directory.file("a.txt")
+        try directory.file("b.txt")
+        let tab = try await loadedTab(directory.url)
+        tab.selection = [first]
+        let host = TestHost(icons ? AnyView(grid(tab, mode: .largeIcons)) : AnyView(list(tab)))
+        // A new view takes the focus a moment later.
+        try await eventually { (host.window.firstResponder as? any FileItemsView)?.nameCell(row: 1) != nil }
+        let view = try #require(itemsView(in: host, icons: icons)), label = try #require(view.nameCell(row: 0)?.nameLabel)
+        let point = label.convert(NSPoint(x: label.bounds.midX, y: label.bounds.midY), to: view)
+        #expect(view.isOnName(point, row: 0) && !view.isOnName(point, row: 1) && !view.isOnName(view.itemFrame(row: 0).origin, row: 0))
+        view.slowClick.mouseDown(try mouseEvent(.leftMouseDown, at: point, in: view), wasOnlySelection: true, onLabel: true, wasFocused: true)
+        view.slowClickReleased(try mouseEvent(.leftMouseUp, at: point, in: view), row: 0)
+        if selectingAnother { view.show([1]) }
+        try await eventually { !view.slowClick.isPending }
+        #expect((tab.renameRequest != nil || host.window.firstResponder is NSText) == !selectingAnother)
     }
 
     /// The view keeps its rows while a name is edited, so its data must not change under it either.
@@ -130,8 +195,7 @@ struct HostedViewTests {
     func aFolderChangingDuringARenameShowsUpOnceTheRenameEnds(icons: Bool) async throws {
         let directory = try TestDirectory()
         let a = try directory.file("a.txt"), b = try directory.file("b.txt"), c = try directory.file("c.txt")
-        let tab = BrowserTab(url: directory.url)
-        try await eventually { !tab.isLoading }
+        let tab = try await loadedTab(directory.url)
         tab.selection = [c]
         let content = { icons ? AnyView(self.grid(tab, mode: .largeIcons)) : AnyView(self.list(tab)) }
         let host = TestHost(content())
@@ -146,7 +210,7 @@ struct HostedViewTests {
         }
         // A new view takes the focus a moment later, which would end the edit.
         try await eventually { host.window.firstResponder is FileTableView || host.window.firstResponder is FileCollectionView }
-        if icons { (host.descendants(FileCollectionView.self).first?.delegate as? FileGridView.Coordinator)?.beginEditing(at: 0) }
+        if icons { (host.descendants(FileCollectionView.self).first?.delegate as? FileGridView.Coordinator)?.beginEditing(row: 0) }
         else { (host.descendants(FileTableView.self).first?.delegate as? FileListView.Coordinator)?.beginEditing(row: 0) }
         #expect(host.window.firstResponder is NSText, "editing the first name")
         try FileManager.default.removeItem(at: a)
@@ -170,8 +234,7 @@ struct HostedViewTests {
         let directory = try TestDirectory()
         let folder = try directory.folder("folder"), file = try directory.file("folder/a.txt")
         for name in ["x.txt", "y.txt"] { try directory.file(name) }
-        let tab = BrowserTab(url: folder)
-        try await eventually { !tab.isLoading }
+        let tab = try await loadedTab(folder)
         let content = { icons ? AnyView(self.grid(tab, mode: .largeIcons)) : AnyView(self.list(tab)) }
         let host = TestHost(content())
         let shown = {
@@ -179,7 +242,7 @@ struct HostedViewTests {
                 : (host.descendants(FileTableView.self).first?.delegate as? FileListView.Coordinator)?.items.count
         }
         try await eventually { shown() == 1 && (host.window.firstResponder is FileTableView || host.window.firstResponder is FileCollectionView) }
-        if icons { (host.descendants(FileCollectionView.self).first?.delegate as? FileGridView.Coordinator)?.beginEditing(at: 0) }
+        if icons { (host.descendants(FileCollectionView.self).first?.delegate as? FileGridView.Coordinator)?.beginEditing(row: 0) }
         else { (host.descendants(FileTableView.self).first?.delegate as? FileListView.Coordinator)?.beginEditing(row: 0) }
         let editor = try #require(host.window.firstResponder as? NSText)
         editor.string = "renamed.txt"
@@ -197,8 +260,7 @@ struct HostedViewTests {
         let directory = try TestDirectory(), preferences = try TestPreferences()
         let file = try directory.file("note.txt")
         let settings = AppSettings(defaults: preferences.defaults)
-        let tab = BrowserTab(url: directory.url, settings: settings)
-        try await eventually { !tab.isLoading }
+        let tab = try await loadedTab(directory.url, settings: settings)
         let host = TestHost(list(tab))
         try await eventually { host.descendants(FileTableView.self).first?.numberOfRows == 1 }
         let table = try #require(host.descendants(FileTableView.self).first)
@@ -213,9 +275,9 @@ struct HostedViewTests {
         #expect(reopened.columns == tab.columns)
         coordinator.beginEditing(row: 0)
         let cell = try #require(table.view(atColumn: table.column(withIdentifier: .init("name")), row: 0, makeIfNecessary: true) as? NameCellView)
-        #expect(cell.label.isEditable && cell.label.currentEditor() != nil)
-        #expect(cell.label.stringValue == file.lastPathComponent)
-        cell.label.currentEditor()?.string = "renamed.txt"
+        #expect(cell.nameLabel.isEditable && cell.nameLabel.currentEditor() != nil)
+        #expect(cell.nameLabel.stringValue == file.lastPathComponent)
+        cell.nameLabel.currentEditor()?.string = "renamed.txt"
         host.window.makeFirstResponder(table)
         try await eventually { FileOperations.exists(directory.path("renamed.txt")) }
         #expect(!FileOperations.exists(file))

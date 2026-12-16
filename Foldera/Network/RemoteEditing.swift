@@ -55,24 +55,7 @@ final class RemoteEditing {
         let remote: URL
         let name: String
         let uploadedVersion: Version?
-        var closed = false
-
-        init(remote: URL, name: String, uploadedVersion: Version?, closed: Bool) {
-            self.remote = remote
-            self.name = name
-            self.uploadedVersion = uploadedVersion
-            self.closed = closed
-        }
-
-        /// Records from older versions hold a date instead: their copies count as never uploaded, so they're
-        /// kept for recovery rather than deleted.
-        init(from decoder: any Decoder) throws {
-            let container = try decoder.container(keyedBy: CodingKeys.self)
-            remote = try container.decode(URL.self, forKey: .remote)
-            name = try container.decode(String.self, forKey: .name)
-            uploadedVersion = try? container.decodeIfPresent(Version.self, forKey: .uploadedVersion)
-            closed = try container.decodeIfPresent(Bool.self, forKey: .closed) ?? false
-        }
+        let closed: Bool
     }
 
     private(set) var sessions: [Session] = []
@@ -95,15 +78,6 @@ final class RemoteEditing {
         self.connections = connections
         self.folder = folder ?? Self.defaultFolder
         self.openFile = openFile
-        if folder == nil, !Self.isTestHost {
-            // Older copies have no upload records: preserve them for manual recovery.
-            let legacy = FileManager.default.temporaryDirectory.appendingPathComponent("Foldera Remote Files")
-            if FileOperations.exists(legacy) {
-                try? prepareFolder()
-                let destination = FileOperations.uniqueURL(named: "Recovered Temporary Files", in: self.folder)
-                try? FileOperations.moveItem(legacy, to: destination)
-            }
-        }
         restoreSessions()
     }
 
@@ -115,7 +89,7 @@ final class RemoteEditing {
             .appendingPathComponent("Foldera/Remote Files", isDirectory: true)
     }
 
-    /// Unit and UI test hosts never recover or migrate the user's real editing copies.
+    /// Unit and UI test hosts never recover the user's real editing copies.
     private static var isTestHost: Bool {
         Bundle.main.bundleIdentifier == "com.wtw0212.foldera.test-host"
             || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
@@ -172,7 +146,7 @@ final class RemoteEditing {
 
     private func download(_ remote: URL, endpoint: RemoteEndpoint) async throws -> URL {
         let name = RemotePath.name(of: remote.remotePath)
-        guard Self.validName(name) else { throw FileOperations.OperationError.invalidName(name) }
+        guard name.isItemName else { throw FileOperations.OperationError.invalidName(name) }
         try prepareFolder()
         let directory = folder.appendingPathComponent(UUID().uuidString)
         let files = directory.appendingPathComponent("files", isDirectory: true)
@@ -322,7 +296,7 @@ final class RemoteEditing {
             let files = directory.appendingPathComponent("files", isDirectory: true)
             guard Version(of: metadata) != nil, Self.isDirectory(files),
                   let data = try? Data(contentsOf: metadata), let record = try? JSONDecoder().decode(Record.self, from: data),
-                  Self.validName(record.name), let endpoint = record.remote.remoteEndpoint else { continue }
+                  record.name.isItemName, let endpoint = record.remote.remoteEndpoint else { continue }
             let local = files.appendingPathComponent(record.name)
             if record.closed, let version = Version(of: local), version == record.uploadedVersion {
                 try? fm.removeItem(at: directory)
@@ -330,10 +304,6 @@ final class RemoteEditing {
                 sessions.append(Session(remote: endpoint.url(path: record.remote.remotePath), local: local, uploadedVersion: record.uploadedVersion, isRecovered: true))
             }
         }
-    }
-
-    private static func validName(_ name: String) -> Bool {
-        !name.isEmpty && name != "." && name != ".." && !name.contains("/") && !name.contains("\0")
     }
 
     private static func isDirectory(_ url: URL) -> Bool {

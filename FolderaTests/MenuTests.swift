@@ -30,12 +30,12 @@ struct MenuTests {
         let tab = BrowserTab(url: directory.url, settings: settings), model = ExplorerWindowModel()
         let bar = CommandBar(model: model, tab: tab, settings: settings)
         for field in SortField.allCases {
-            try invoke(bar.sortMenu(), field.title)
+            try invoke(ContextMenus.sortMenu(tab: tab), field.title)
             #expect(tab.sort.field == field)
         }
-        try invoke(bar.sortMenu(), L10n.text("Descending"))
+        try invoke(ContextMenus.sortMenu(tab: tab), L10n.text("Descending"))
         #expect(!tab.sort.ascending)
-        try invoke(bar.sortMenu(), L10n.text("Ascending"))
+        try invoke(ContextMenus.sortMenu(tab: tab), L10n.text("Ascending"))
         #expect(tab.sort.ascending)
         for mode in ViewMode.allCases {
             let menu = bar.viewMenu()
@@ -57,8 +57,7 @@ struct MenuTests {
     @Test func selectionMenuSelectsInvertsAndClears() async throws {
         let directory = try TestDirectory()
         try directory.file("one.txt"); try directory.file("two.txt")
-        let tab = BrowserTab(url: directory.url)
-        try await eventually { !tab.isLoading }
+        let tab = try await loadedTab(directory.url)
         let bar = CommandBar(model: ExplorerWindowModel(), tab: tab)
         try invoke(bar.moreMenu(), L10n.text("Select all"))
         #expect(tab.selection.count == 2)
@@ -75,8 +74,7 @@ struct MenuTests {
         let directory = try TestDirectory(), preferences = try TestPreferences()
         let quickAccess = QuickAccess(defaults: preferences.defaults)
         let folder = try directory.folder("nested")
-        let tab = BrowserTab(url: directory.url)
-        try await eventually { !tab.isLoading }
+        let tab = try await loadedTab(directory.url)
         tab.selection = [folder]
         var opened: URL?
         let menu = ContextMenus.itemMenu(tab: tab, quickAccess: quickAccess) { opened = $0 }
@@ -97,8 +95,7 @@ struct MenuTests {
     @Test func contextMenusAdaptToFilesArchivesAndMultipleSelections() async throws {
         let directory = try TestDirectory()
         let text = try directory.file("note.txt"), first = try directory.file("first.zip"), second = try directory.file("second.zip")
-        let tab = BrowserTab(url: directory.url)
-        try await eventually { !tab.isLoading }
+        let tab = try await loadedTab(directory.url)
         tab.selection = [text]
         let fileMenu = ContextMenus.itemMenu(tab: tab) { _ in }
         #expect(fileMenu.items.contains { $0.title == L10n.text("Open with") && $0.submenu != nil })
@@ -115,8 +112,7 @@ struct MenuTests {
     @Test func backgroundMenuProvidesCheckedSortAndCreatesTextDocuments() async throws {
         let directory = try TestDirectory(), preferences = try TestPreferences()
         let quickAccess = QuickAccess(defaults: preferences.defaults)
-        let tab = BrowserTab(url: directory.url)
-        try await eventually { !tab.isLoading }
+        let tab = try await loadedTab(directory.url)
         let menu = ContextMenus.backgroundMenu(tab: tab, quickAccess: quickAccess)
         let sort = try #require(menu.items.first { $0.title == L10n.text("Sort by") }?.submenu)
         for field in SortField.allCases {
@@ -147,5 +143,21 @@ struct MenuTests {
         let empty = SubfolderMenu.make(for: chosen, tab: tab)
         #expect(empty.items.count == 1 && !empty.items[0].isEnabled)
         #expect(SubfolderMenu.make(for: BrowserTab.thisMacURL, tab: tab).items.count == VolumeMonitor.shared.volumes.count)
+    }
+
+    /// Every chevron's menu shows the way to the folder on screen, not only the last one, also from inside an archive there.
+    @Test func breadcrumbMenusHighlightEveryFolderOnTheWay() throws {
+        let directory = try TestDirectory()
+        let shown = try directory.folder("One/Two/Three")
+        for sibling in ["On", "One/Tw", "One/Two/Thre"] { try directory.folder(sibling) }
+        func highlighted(in folder: URL, from location: URL) -> [String] {
+            SubfolderMenu.make(for: folder, tab: BrowserTab(url: location)).items.filter { $0.attributedTitle != nil }.map(\.title)
+        }
+        for location in [shown, ArchiveLocation(archive: shown.appendingPathComponent("Notes.zip")).url] {
+            #expect(highlighted(in: directory.url, from: location) == ["One"])
+            #expect(highlighted(in: directory.path("One"), from: location) == ["Two"])
+            #expect(highlighted(in: directory.path("One/Two"), from: location) == ["Three"])
+            #expect(highlighted(in: shown, from: location).isEmpty)
+        }
     }
 }

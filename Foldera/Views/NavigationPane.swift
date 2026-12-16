@@ -290,11 +290,7 @@ struct NavigationPane: View {
         Button(L10n.text("Open")) { open(url) }
         Button(L10n.text("Open in new tab")) { model.newTab(url: url) }
         Divider()
-        if quickAccess.isPinned(url) {
-            Button(L10n.text("Unpin from Quick access")) { quickAccess.unpin(url) }
-        } else {
-            Button(L10n.text("Pin to Quick access")) { quickAccess.pin(url) }
-        }
+        Button(quickAccess.toggleTitle(for: [url])) { quickAccess.toggle([url]) }
         Button(L10n.text("Show in Finder")) { NSWorkspace.shared.open(url) }
         if let volume {
             Divider()
@@ -349,7 +345,7 @@ private struct PinDropDelegate: DropDelegate {
     var into: URL? = nil
     @Binding var zone: PinDropZone?
 
-    private var urls: [URL] { FileDrop.fileURLs(from: NSPasteboard(name: .drag)) }
+    private var urls: [URL] { ItemPasteboard.urls(from: NSPasteboard(name: .drag)) }
 
     func validateDrop(info: DropInfo) -> Bool { !urls.isEmpty }
 

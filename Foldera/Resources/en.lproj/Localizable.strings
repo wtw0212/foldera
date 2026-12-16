@@ -283,10 +283,9 @@
 "Host:" = "Host:";
 "Items on a server can’t be moved to the Trash. This can’t be undone." = "Items on a server can’t be moved to the Trash. This can’t be undone.";
 "Key file:" = "Key file:";
-"Location: %@" = "Location: %@";
+"%@: %@" = "%@: %@";
 "Login folder" = "Login folder";
 "Looking for file servers…" = "Looking for file servers…";
-"Modified: %@" = "Modified: %@";
 "Name:" = "Name:";
 "Network" = "Network";
 "Network drives" = "Network drives";
@@ -328,7 +327,6 @@
 "This private key is protected with a passphrase." = "This private key is protected with a passphrase.";
 "Trust New Key" = "Trust New Key";
 "Trust and Connect" = "Trust and Connect";
-"Type: %@" = "Type: %@";
 "User name:" = "User name:";
 "You don’t have permission to access “%@” on the server." = "You don’t have permission to access “%@” on the server.";
 "“%@” isn’t a server address Foldera can connect to." = "“%@” isn’t a server address Foldera can connect to.";

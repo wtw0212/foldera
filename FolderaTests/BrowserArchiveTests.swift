@@ -6,11 +6,13 @@ import Testing
 @Suite(.serialized)
 @MainActor
 struct BrowserArchiveTests {
+    private let directory: TestDirectory
+
+    init() throws { directory = try TestDirectory() }
+
     @Test func compressAndExtractCommandsSelectTheCreatedItemsAndKeepOriginalFiles() async throws {
-        let directory = try TestDirectory()
         let original = try directory.file("note.txt", contents: "archive payload")
-        let tab = BrowserTab(url: directory.url)
-        try await eventually { !tab.isLoading }
+        let tab = try await loadedTab(directory.url)
         tab.selection = [original]
         tab.compressSelection(.zip)
         let archive = directory.path("note.txt.zip")
@@ -32,17 +34,10 @@ struct BrowserArchiveTests {
     @Test func openingATarGzExtractsItIntoAFolderNamedAfterIt() async throws {
         let errors = ErrorCollector()
         defer { #expect(errors.messages.isEmpty) }
-        let directory = try TestDirectory()
         _ = try directory.file("note.txt", contents: "archive payload")
         let archive = directory.path("note.tar.gz")
-        let tar = Process()
-        tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-        tar.arguments = ["-czf", archive.path, "-C", directory.url.path, "note.txt"]
-        try tar.run()
-        tar.waitUntilExit()
-        try #require(tar.terminationStatus == 0)
-        let tab = BrowserTab(url: directory.url)
-        try await eventually { !tab.isLoading }
+        try runTool("/usr/bin/tar", ["-czf", archive.path, "note.txt"], in: directory.url)
+        let tab = try await loadedTab(directory.url)
         tab.selection = [archive]
         try #require(tab.selectedItems.map(\.url) == [archive])
         tab.openSelection()
@@ -54,11 +49,9 @@ struct BrowserArchiveTests {
     }
 
     @Test func archiveCompletionReplacesSelectionFromAnInFlightReload() async throws {
-        let directory = try TestDirectory()
         let archive = try directory.file("notes.zip")
         let folder = try directory.folder("notes")
-        let tab = BrowserTab(url: directory.url)
-        try await eventually { !tab.isLoading }
+        let tab = try await loadedTab(directory.url)
         tab.selection = [archive]
         tab.reload() // A directory watcher can still be reloading the old selection when extraction finishes.
         try #require(tab.isLoading)
@@ -71,14 +64,12 @@ struct BrowserArchiveTests {
         let savedOpener = ArchiveWindows.opener
         ArchiveWindows.opener = nil
         defer { ArchiveWindows.opener = savedOpener }
-        let directory = try TestDirectory()
         let folder = try directory.folder("Notes")
         try "first".write(to: folder.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
         try FileManager.default.createDirectory(at: folder.appendingPathComponent("Deep"), withIntermediateDirectories: false)
         try "second".write(to: folder.appendingPathComponent("Deep/b*?.txt"), atomically: true, encoding: .utf8)
-        let archive = try Archives.compress([folder], format: .sevenZip, fallbackFolder: directory.url)
-        let tab = BrowserTab(url: directory.url)
-        try await eventually { !tab.isLoading }
+        let archive = try Archives.compress([folder], format: .sevenZip, to: directory.path("Notes.7z"))
+        let tab = try await loadedTab(directory.url)
         tab.selection = [archive]
         tab.openSelection()
         try await eventually(timeout: .seconds(10)) { tab.isInsideArchive && tab.items.map(\.name) == ["Notes"] }
@@ -116,7 +107,6 @@ struct BrowserArchiveTests {
         let savedOpener = ArchiveWindows.opener
         ArchiveWindows.opener = nil
         defer { ArchiveWindows.opener = savedOpener }
-        let directory = try TestDirectory()
         let file = try directory.file("secret.txt", contents: "hidden")
         let archive = directory.path("locked.7z")
         let phrase = UUID().uuidString
@@ -129,8 +119,7 @@ struct BrowserArchiveTests {
             return asked.count == 1 ? "wrong" : phrase
         }
         defer { BrowserTab.passwordPrompt = nil; ArchiveCatalog.shared.setPassword(nil, for: archive) }
-        let tab = BrowserTab(url: directory.url)
-        try await eventually { !tab.isLoading }
+        let tab = try await loadedTab(directory.url)
         tab.selection = [archive]
         tab.openSelection()
         try await eventually(timeout: .seconds(10)) { tab.isInsideArchive && tab.items.map(\.name) == ["secret.txt"] }
@@ -140,7 +129,6 @@ struct BrowserArchiveTests {
     }
 
     @Test func archivesOpenInTheirOwnWindowAfterThePasswordIsKnown() async throws {
-        let directory = try TestDirectory()
         let file = try directory.file("secret.txt", contents: "hidden")
         let archive = directory.path("locked.7z")
         var options = Archives.Options(format: .sevenZip)
@@ -152,8 +140,7 @@ struct BrowserArchiveTests {
         ArchiveWindows.opener = { opened.append($0) }
         BrowserTab.passwordPrompt = { _, _ in prompts += 1; return nil }
         defer { BrowserTab.passwordPrompt = nil; ArchiveWindows.opener = savedOpener }
-        let tab = BrowserTab(url: directory.url)
-        try await eventually { !tab.isLoading }
+        let tab = try await loadedTab(directory.url)
         tab.selection = [archive]
 
         // Cancelling the password opens nothing and leaves this window where it was.
@@ -170,12 +157,10 @@ struct BrowserArchiveTests {
     }
 
     @Test func extractingToAChosenFolderOpensItAndSelectsTheResult() async throws {
-        let directory = try TestDirectory()
         let original = try directory.file("note.txt", contents: "archive payload")
         let target = try directory.folder("chosen")
-        let archive = try Archives.compress([original], fallbackFolder: directory.url)
-        let tab = BrowserTab(url: directory.url)
-        try await eventually { !tab.isLoading }
+        let archive = try Archives.compress([original], to: directory.path("note.txt.zip"))
+        let tab = try await loadedTab(directory.url)
         tab.selection = [archive]
         tab.extractSelection(.folder(target, ownFolder: true))
         // The new folder named after the archive opens itself.
@@ -202,7 +187,6 @@ struct BrowserArchiveTests {
     }
 
     @Test func clipboardCopiesThenMovesRealFilesWithASeparatePasteboard() async throws {
-        let directory = try TestDirectory()
         let copyTarget = try directory.folder("copied"), moveTarget = try directory.folder("moved")
         let source = try directory.file("note.txt", contents: "clipboard payload")
         let pasteboard = NSPasteboard(name: .init("FolderaCopyMoveTests-\(UUID())"))
@@ -235,7 +219,7 @@ struct BrowserArchiveTests {
     }
 
     /// A 7z with "Notes/a.txt", "Notes/photo.png" and a 1 MB "Notes/big.bin", plus its location.
-    private func makeNotesArchive(in directory: TestDirectory) throws -> URL {
+    private func makeNotesArchive() throws -> URL {
         let folder = try directory.folder("Notes")
         try "first".write(to: folder.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
         let image = NSImage(size: NSSize(width: 8, height: 8), flipped: false) { rect in
@@ -246,14 +230,14 @@ struct BrowserArchiveTests {
         let png = NSBitmapImageRep(data: try #require(image.tiffRepresentation))?.representation(using: .png, properties: [:])
         try #require(png).write(to: folder.appendingPathComponent("photo.png"))
         try Data(repeating: 7, count: 1_000_000).write(to: folder.appendingPathComponent("big.bin"))
-        let archive = try Archives.compress([folder], format: .sevenZip, fallbackFolder: directory.url)
+        let archive = try Archives.compress([folder], format: .sevenZip, to: directory.path("Notes.7z"))
         try FileManager.default.removeItem(at: folder)
         return archive
     }
 
     @Test func aTabKeepsItsArchivesListingUntilItLeaves() async throws {
-        let directory = try TestDirectory(), preferences = try TestPreferences()
-        let archive = try makeNotesArchive(in: directory)
+        let preferences = try TestPreferences()
+        let archive = try makeNotesArchive()
         let tab = BrowserTab(url: ArchiveLocation(archive: archive).url, settings: AppSettings(defaults: preferences.defaults))
         try await eventually { tab.items.map(\.name) == ["Notes"] }
         ArchiveCatalog.shared.release(archive)
@@ -278,13 +262,9 @@ struct BrowserArchiveTests {
 
     /// `tar -cf x.tar ./folder/file` lists only "./folder/file"; 7-Zip knows the folder only as "./folder".
     @Test func foldersImpliedByDotPrefixedPathsCanBeExtracted() throws {
-        let directory = try TestDirectory()
         try directory.file("src/dir/sub/a.txt", contents: "a")
-        let archive = directory.path("dots.tar"), tar = Process()
-        tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-        tar.arguments = ["-c", "-f", archive.path, "-C", directory.path("src").path, "./dir/sub/a.txt"]
-        try tar.run()
-        tar.waitUntilExit()
+        let archive = directory.path("dots.tar")
+        try runTool("/usr/bin/tar", ["-c", "-f", archive.path, "./dir/sub/a.txt"], in: directory.path("src"))
         let catalog = ArchiveCatalog(), location = ArchiveLocation(archive: archive, path: "dir")
         #expect(try catalog.children(of: location).map(\.path) == ["dir/sub"])
         let created = try ArchiveDirectory.extractKeepingBoth([location], from: archive, into: directory.folder("out"), catalog: catalog)
@@ -293,8 +273,7 @@ struct BrowserArchiveTests {
     }
 
     @Test func extractingReportsProgressAndCancellingCleansUp() async throws {
-        let directory = try TestDirectory()
-        let archive = try makeNotesArchive(in: directory)
+        let archive = try makeNotesArchive()
         let total = try #require(ArchiveCatalog.shared.unpackedSize(of: [], in: archive))
         #expect(total > 1_000_000)
         #expect(ArchiveCatalog.shared.unpackedSize(of: ["Notes/a.txt"], in: archive) == 5)
@@ -317,8 +296,7 @@ struct BrowserArchiveTests {
     }
 
     @Test func draggingArchiveItemsPromisesFilesAndDropsExtractThemInFoldera() async throws {
-        let directory = try TestDirectory()
-        let archive = try makeNotesArchive(in: directory)
+        let archive = try makeNotesArchive()
         let note = ArchiveLocation(archive: archive, path: "Notes/a.txt")
         _ = try ArchiveCatalog.shared.children(of: ArchiveLocation(archive: archive))
 
@@ -352,7 +330,6 @@ struct BrowserArchiveTests {
     }
 
     @Test func changedArchivesInvalidateListingsPreviewsAndThumbnails() async throws {
-        let directory = try TestDirectory()
         let source = try directory.file("note.txt", contents: "first")
         let archive = directory.path("notes.zip")
         let options = Archives.Options(format: .zip, level: .store)
@@ -384,7 +361,7 @@ struct BrowserArchiveTests {
         #expect(try String(contentsOf: newCopy, encoding: .utf8) == "other")
         #expect(try String(contentsOf: oldCopy, encoding: .utf8) == "first", "a copy already open in Quick Look remains usable")
 
-        let photoArchive = try makeNotesArchive(in: directory)
+        let photoArchive = try makeNotesArchive()
         let photoEntry = try #require(ArchiveCatalog.shared.children(of: ArchiveLocation(archive: photoArchive, path: "Notes")).first { $0.name == "photo.png" })
         let photo = FileItem(archiveEntry: photoEntry, in: photoArchive)
         #expect(await Thumbnails.shared.load(for: photo, size: 64, scale: 1) != nil)
@@ -397,8 +374,7 @@ struct BrowserArchiveTests {
     }
 
     @Test func archiveItemsGetThumbnailsDetailsAndQuickLookFromCopies() async throws {
-        let directory = try TestDirectory()
-        let archive = try makeNotesArchive(in: directory)
+        let archive = try makeNotesArchive()
         let root = ArchiveLocation(archive: archive)
         let items = try ArchiveCatalog.shared.children(of: ArchiveLocation(archive: archive, path: "Notes"))
             .map { FileItem(archiveEntry: $0, in: archive) }
@@ -430,8 +406,7 @@ struct BrowserArchiveTests {
     }
 
     @Test func typedPathsGoThroughArchives() throws {
-        let directory = try TestDirectory()
-        let archive = try makeNotesArchive(in: directory)
+        let archive = try makeNotesArchive()
         #expect(ArchiveLocation.resolve(archive.path + "/Notes/a.txt") == ArchiveLocation(archive: archive, path: "Notes/a.txt"))
         #expect(ArchiveLocation.resolve(archive.path + "/Notes/../Notes") == ArchiveLocation(archive: archive, path: "Notes"))
         #expect(ArchiveLocation.resolve(directory.url.path + "/missing/file") == nil)
@@ -440,8 +415,7 @@ struct BrowserArchiveTests {
     }
 
     @Test func extractingFromAnArchiveWindowOpensTheResultInANewTab() async throws {
-        let directory = try TestDirectory()
-        let archive = try makeNotesArchive(in: directory)
+        let archive = try makeNotesArchive()
         let target = try directory.folder("target")
         let tab = BrowserTab(url: ArchiveLocation(archive: archive, path: "Notes").url)
         try await eventually(timeout: .seconds(10)) { tab.items.count == 3 }

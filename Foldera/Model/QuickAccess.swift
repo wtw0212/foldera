@@ -13,11 +13,7 @@ final class QuickAccess {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        if let paths = defaults.stringArray(forKey: Self.key) {
-            urls = paths.map { URL(fileURLWithPath: $0).normalizedFileURL }
-        } else {
-            urls = StandardLocations.pinned.map(\.url.normalizedFileURL)
-        }
+        urls = defaults.folders(forKey: Self.key) ?? StandardLocations.pinned.map(\.url.normalizedFileURL)
     }
 
     var locations: [Location] { urls.map(Self.location(for:)) }
@@ -25,6 +21,16 @@ final class QuickAccess {
     func isPinned(_ url: URL) -> Bool {
         urls.contains(url.normalizedFileURL)
     }
+
+    func arePinned(_ folders: [URL]) -> Bool { folders.allSatisfy(isPinned) }
+
+    /// What `toggle` does to `folders`, for its menu item.
+    func toggleTitle(for folders: [URL]) -> String {
+        arePinned(folders) ? L10n.text("Unpin from Quick access") : L10n.text("Pin to Quick access")
+    }
+
+    /// Unpins folders that all are pinned; otherwise pins those that aren't.
+    func toggle(_ folders: [URL]) { folders.forEach(arePinned(folders) ? unpin : pin) }
 
     func pin(_ url: URL) {
         let url = url.normalizedFileURL
@@ -41,12 +47,11 @@ final class QuickAccess {
     /// Pins folders dropped onto Quick access, just before `target` (nil: at the end, or the start when
     /// `atStart`). Folders that are already pinned move to the drop position.
     func insert(_ folders: [URL], before target: URL?, atStart: Bool = false) {
-        let folders = folders.map(\.normalizedFileURL)
+        let folders = folders.uniqueFolders
         guard !folders.isEmpty, target.map({ !folders.contains($0.normalizedFileURL) }) ?? true else { return }
         urls.removeAll { folders.contains($0) }
         let index = target.flatMap { urls.firstIndex(of: $0.normalizedFileURL) } ?? (atStart ? 0 : urls.endIndex)
-        var seen = Set<URL>()
-        urls.insert(contentsOf: folders.filter { seen.insert($0).inserted }, at: index)
+        urls.insert(contentsOf: folders, at: index)
         save()
     }
 
@@ -59,15 +64,12 @@ final class QuickAccess {
     }
 
     private func save() {
-        defaults.set(urls.map(\.path), forKey: Self.key)
+        defaults.setFolders(urls, forKey: Self.key)
     }
 
     /// Standard folders keep their colored icons; anything else shows as a folder.
     static func location(for url: URL) -> Location {
-        if let standard = (StandardLocations.pinned + [StandardLocations.home]).first(where: { $0.url.normalizedFileURL == url }) {
-            return standard
-        }
-        return Location(
+        StandardLocations.at(url) ?? Location(
             url: url,
             title: FileManager.default.displayName(atPath: url.path),
             symbol: "folder_filled",
@@ -87,12 +89,10 @@ final class FolderTree {
     }
 
     private var expanded: Set<String> = []
-    private var children: [String: [URL]] = [:]
+    /// No entry until loaded; empty when the folder has no subfolders.
+    private(set) var children: [String: [URL]] = [:]
 
     func isExpanded(_ key: String) -> Bool { expanded.contains(key) }
-
-    /// nil until loaded; empty when the folder has no subfolders.
-    func knownChildren(_ key: String) -> [URL]? { children[key] }
 
     func toggle(_ key: String, url: URL) {
         if expanded.contains(key) {
@@ -119,19 +119,14 @@ final class FolderTree {
         return result
     }
 
-    private static func subfolders(of url: URL) -> [URL] {
+    static func subfolders(of url: URL) -> [URL] {
         let showHidden = AppSettings.shared.showHiddenFiles
-        let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey, .isHiddenKey]
         let items = (try? FileManager.default.contentsOfDirectory(
             at: url,
-            includingPropertiesForKeys: keys,
+            includingPropertiesForKeys: [.isDirectoryKey, .isPackageKey, .isHiddenKey],
             options: showHidden ? [] : [.skipsHiddenFiles]
         )) ?? []
-        return items
-            .filter { item in
-                let values = try? item.resourceValues(forKeys: Set(keys))
-                return values?.isDirectory == true && values?.isPackage != true
-            }
+        return QuickAccess.pinnableFolders(items)
             .map(\.normalizedFileURL)
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
     }

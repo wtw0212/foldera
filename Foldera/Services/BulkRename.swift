@@ -100,8 +100,8 @@ nonisolated enum BulkRename {
     /// folder that is renamed too (search results): their new paths would be gone once the folder has its new name.
     static func problems(for items: [Item], newNames: [String]) -> [Int: String] {
         var problems: [Int: String] = [:]
-        let renamedPaths = Set(items.map { $0.url.path.lowercased() })
-        let renamedFolders = Set(zip(items, newNames).filter { $0.url.lastPathComponent != $1 }.map { $0.0.url.path.lowercased() })
+        let renamedPaths = Set(items.map { FileOperations.nameKey($0.url.path) })
+        let renamedFolders = Set(zip(items, newNames).filter { $0.url.lastPathComponent != $1 }.map { FileOperations.nameKey($0.0.url.path) })
         var seen: [String: Int] = [:]
         for (index, name) in newNames.enumerated() {
             let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -109,7 +109,7 @@ nonisolated enum BulkRename {
                 problems[index] = "Name can’t be empty"
                 continue
             }
-            if name.contains("/") || name.contains(":") {
+            if name.utf8.contains(UInt8(ascii: "/")) || name.contains(":") {
                 problems[index] = "Names can’t contain “/” or “:”"
                 continue
             }
@@ -118,7 +118,7 @@ nonisolated enum BulkRename {
                 continue
             }
             let target = items[index].url.deletingLastPathComponent().appendingPathComponent(name)
-            let key = target.path.lowercased()
+            let key = FileOperations.nameKey(target.path)
             if let first = seen[key] {
                 problems[index] = "Same name as another item"
                 problems[first] = problems[first] ?? "Same name as another item"
@@ -129,10 +129,8 @@ nonisolated enum BulkRename {
             if !renamedPaths.contains(key), FileOperations.exists(target) {
                 problems[index] = "An item with this name already exists"
             }
-            if name != items[index].url.lastPathComponent {
-                var folder = items[index].url.deletingLastPathComponent()
-                while folder.path != "/", !renamedFolders.contains(folder.path.lowercased()) { folder.deleteLastPathComponent() }
-                if folder.path != "/" { problems[index] = "Its folder is being renamed too" }
+            if name != items[index].url.lastPathComponent, FileOperations.isInside(items[index].url.path, renamedFolders) {
+                problems[index] = "Its folder is being renamed too"
             }
         }
         return problems
@@ -157,27 +155,26 @@ nonisolated enum BulkRename {
             }
             return changes
         } catch {
-            var created = (error as? FileChange.Failure)?.remaining.createdURLs ?? []
-            var moveCleanups = (error as? FileChange.Failure)?.remaining.moveCleanups ?? []
+            var created: [URL] = [], moveCleanups: [(source: URL, completeCopy: URL)] = []
+            func keepReceipts(of error: Error) {
+                guard let failure = error as? FileChange.Failure else { return }
+                created += failure.remaining.createdURLs
+                moveCleanups += failure.remaining.moveCleanups
+            }
+            func putBack(_ index: Int, as url: URL) {
+                let current = staged[index].current
+                guard !moveCleanups.contains(where: { $0.source.path == current.path }) else { return }
+                do {
+                    try FileOperations.moveItem(current, to: url, fileManager: fileManager)
+                    staged[index].current = url
+                } catch {
+                    keepReceipts(of: error)
+                }
+            }
+            keepReceipts(of: error)
             // Free original names before restoring a batch that may contain cycles.
-            for index in staged.indices where staged[index].current == staged[index].to && !moveCleanups.contains(where: { $0.source.path == staged[index].current.path }) {
-                do {
-                    try FileOperations.moveItem(staged[index].current, to: staged[index].temp, fileManager: fileManager)
-                    staged[index].current = staged[index].temp
-                } catch {
-                    created += (error as? FileChange.Failure)?.remaining.createdURLs ?? []
-                    moveCleanups += (error as? FileChange.Failure)?.remaining.moveCleanups ?? []
-                }
-            }
-            for index in staged.indices where !moveCleanups.contains(where: { $0.source.path == staged[index].current.path }) {
-                do {
-                    try FileOperations.moveItem(staged[index].current, to: staged[index].from, fileManager: fileManager)
-                    staged[index].current = staged[index].from
-                } catch {
-                    created += (error as? FileChange.Failure)?.remaining.createdURLs ?? []
-                    moveCleanups += (error as? FileChange.Failure)?.remaining.moveCleanups ?? []
-                }
-            }
+            for index in staged.indices where staged[index].current == staged[index].to { putBack(index, as: staged[index].temp) }
+            for index in staged.indices { putBack(index, as: staged[index].from) }
             let remaining = staged.filter { $0.current.path != $0.from.path }.map { (from: $0.from, to: $0.current) }
             if !created.isEmpty || !moveCleanups.isEmpty {
                 throw FileChange.Failure(cause: error, remaining: .composite([.batchRenamed(remaining), .created(Array(Set(created)))]

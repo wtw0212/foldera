@@ -12,20 +12,11 @@ struct NIOSSHSignatureTests {
     private func certificate(caBits bits: String) throws -> (type: String, blob: Data) {
         let directory = try TestDirectory()
         for (name, type, size) in [("ca", "ecdsa", bits), ("user", "ed25519", "256")] {
-            try sshKeygen(["-q", "-t", type, "-b", size, "-N", "", "-C", "foldera-tests", "-f", directory.path(name).path])
+            try runTool("/usr/bin/ssh-keygen", ["-q", "-t", type, "-b", size, "-N", "", "-C", "foldera-tests", "-f", directory.path(name).path])
         }
-        try sshKeygen(["-q", "-s", directory.path("ca").path, "-I", "foldera-tests", "-n", "user", directory.path("user.pub").path])
+        try runTool("/usr/bin/ssh-keygen", ["-q", "-s", directory.path("ca").path, "-I", "foldera-tests", "-n", "user", directory.path("user.pub").path])
         let line = try String(contentsOf: directory.path("user-cert.pub"), encoding: .utf8).split(separator: " ")
         return (String(line[0]), try #require(Data(base64Encoded: String(line[1]))))
-    }
-
-    private func sshKeygen(_ arguments: [String]) throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
-        process.arguments = arguments
-        try process.run()
-        process.waitUntilExit()
-        try #require(process.terminationStatus == 0)
     }
 
     private func sshString(_ bytes: [UInt8]) -> Data {

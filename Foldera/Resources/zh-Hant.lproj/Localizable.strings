@@ -283,10 +283,9 @@
 "Host:" = "主機：";
 "Items on a server can’t be moved to the Trash. This can’t be undone." = "伺服器上的項目無法移到垃圾桶。此動作無法還原。";
 "Key file:" = "金鑰檔案：";
-"Location: %@" = "位置：%@";
+"%@: %@" = "%@：%@";
 "Login folder" = "登入資料夾";
 "Looking for file servers…" = "正在尋找檔案伺服器⋯";
-"Modified: %@" = "修改日期：%@";
 "Name:" = "名稱：";
 "Network" = "網路";
 "Network drives" = "網路磁碟機";
@@ -328,7 +327,6 @@
 "This private key is protected with a passphrase." = "此私密金鑰受密語保護。";
 "Trust New Key" = "信任新金鑰";
 "Trust and Connect" = "信任並連線";
-"Type: %@" = "類型：%@";
 "User name:" = "使用者名稱：";
 "You don’t have permission to access “%@” on the server." = "你沒有權限存取伺服器上的「%@」。";
 "“%@” isn’t a server address Foldera can connect to." = "「%@」不是 Foldera 可以連線的伺服器位址。";

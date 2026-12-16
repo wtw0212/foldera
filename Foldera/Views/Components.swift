@@ -56,6 +56,21 @@ struct IconButton: View {
     }
 }
 
+/// The small "x" that dismisses a bar or cancels a transfer.
+struct CloseButton: View {
+    let help: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
+        }
+        .buttonStyle(SubtleButtonStyle(padding: EdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4)))
+        .accessibilityLabel(help)
+        .hint(help)
+    }
+}
+
 struct VerticalSeparator: View {
     var body: some View {
         Rectangle()
@@ -115,6 +130,15 @@ extension NSMenu {
         return item
     }
 
+    @discardableResult
+    func add(_ title: String, symbol: String? = nil, submenu: NSMenu) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.image = symbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }
+        item.submenu = submenu
+        addItem(item)
+        return item
+    }
+
     func addSeparator() {
         addItem(.separator())
     }
@@ -158,7 +182,7 @@ struct FolderDropTarget: ViewModifier {
             .onDrop(of: [.fileURL, .remoteItem], isTargeted: Binding(get: { isTargeted }, set: { isTargeted = $0 && Self.acceptsDrops(folder) })) { _ in
                 // The drag pasteboard can be read synchronously, and carries server items too.
                 guard Self.acceptsDrops(folder) else { return false }
-                return FileDrop.perform(FileDrop.fileURLs(from: NSPasteboard(name: .drag)), into: folder)
+                return FileDrop.perform(ItemPasteboard.urls(from: NSPasteboard(name: .drag)), into: folder)
             }
     }
 }

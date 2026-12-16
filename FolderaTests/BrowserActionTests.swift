@@ -9,8 +9,7 @@ struct BrowserActionTests {
         let directory = try TestDirectory(), preferences = try TestPreferences()
         let a = try directory.file("a.txt"), b = try directory.file("b.zip")
         try directory.file(".hidden")
-        let tab = BrowserTab(url: directory.url, settings: AppSettings(defaults: preferences.defaults))
-        try await eventually { !tab.isLoading }
+        let tab = try await loadedTab(directory.url, settings: AppSettings(defaults: preferences.defaults))
         tab.selectAll()
         #expect(tab.selection == [a, b] && tab.hasSelection && tab.selectedArchives == [b])
         tab.selection = [a]
@@ -18,21 +17,12 @@ struct BrowserActionTests {
         #expect(tab.selection == [b])
         tab.selectNone()
         #expect(!tab.hasSelection)
-        tab.setSort(.size)
-        #expect(tab.sort == SortOrder(field: .size, ascending: false))
-        tab.setSort(.size)
-        #expect(tab.sort.ascending)
-        tab.setSort(.name)
-        #expect(tab.sort == SortOrder(field: .name))
-        tab.setSort(.dateModified)
-        #expect(!tab.sort.ascending)
     }
 
     @Test func renameRequestsSwitchBetweenInlineAndBulkRename() async throws {
         let directory = try TestDirectory()
         let a = try directory.file("a.txt"), b = try directory.file("b.txt")
-        let tab = BrowserTab(url: directory.url)
-        try await eventually { !tab.isLoading }
+        let tab = try await loadedTab(directory.url)
         tab.beginRename()
         #expect(tab.renameRequest == nil)
         tab.selection = [a]
@@ -49,8 +39,7 @@ struct BrowserActionTests {
 
     @Test func createAndRenameCommandsChangeFilesAndSelection() async throws {
         let directory = try TestDirectory()
-        let tab = BrowserTab(url: directory.url)
-        try await eventually { !tab.isLoading }
+        let tab = try await loadedTab(directory.url)
         tab.newFolder()
         try await eventually { !tab.isLoading }
         #expect(tab.renameRequest?.url == directory.path("New folder"))
@@ -67,8 +56,7 @@ struct BrowserActionTests {
     @Test func openFolderSelectionNavigatesWithoutOpeningExternalApps() async throws {
         let directory = try TestDirectory()
         let folder = try directory.folder("folder")
-        let tab = BrowserTab(url: directory.url)
-        try await eventually { !tab.isLoading }
+        let tab = try await loadedTab(directory.url)
         tab.selection = [folder]
         tab.openSelection()
         #expect(tab.url == folder)

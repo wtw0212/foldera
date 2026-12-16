@@ -22,7 +22,7 @@ final class RecentItems {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        items = defaults.data(forKey: Self.key).flatMap { try? JSONDecoder().decode([RecentItem].self, from: $0) } ?? []
+        items = defaults.list(forKey: Self.key)
     }
 
     /// Moves `url` to the top. This Mac and Network are pages, not items, and aren't recorded.
@@ -57,6 +57,6 @@ final class RecentItems {
     }
 
     private func persist() {
-        defaults.set(try? JSONEncoder().encode(items), forKey: Self.key)
+        defaults.setList(items, forKey: Self.key)
     }
 }

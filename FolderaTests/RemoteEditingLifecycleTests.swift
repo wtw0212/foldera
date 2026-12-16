@@ -6,19 +6,27 @@ import Testing
 @MainActor
 @Suite(.serialized)
 struct RemoteEditingLifecycleTests {
-    private func editing(_ cache: TestDirectory, server: FakeRemoteFileSystem) -> RemoteEditing {
-        let connections = RemoteConnections(connector: { _ in server })
+    /// Editing copies go to `cache`; the server's files are those of `remote`.
+    private let cache: TestDirectory, remote: TestDirectory, server = FakeRemoteFileSystem()
+
+    init() throws {
+        cache = try TestDirectory()
+        remote = try TestDirectory()
+    }
+
+    private func editing(_ server: FakeRemoteFileSystem? = nil) -> RemoteEditing {
+        let system = server ?? self.server
+        let connections = RemoteConnections(connector: { _ in system })
         return RemoteEditing(connections: connections, folder: cache.url, openFile: { _ in }, retryDelay: 60)
     }
 
     @Test func repeatedAndOverlappingOpensShareOneEditingCopy() async throws {
-        let cache = try TestDirectory(), remote = try TestDirectory()
-        let started = EditingTestGate(), release = EditingTestGate()
+        let started = TestGate(), release = TestGate()
         let server = FakeRemoteFileSystem(beforeList: {
             await started.open()
             await release.wait()
         })
-        let manager = editing(cache, server: server)
+        let manager = editing(server)
         let original = try remote.file("shared.txt", contents: "v1")
         let address = uniqueEndpoint().url(path: original.path)
         let first = Task { try await manager.open(address) }
@@ -35,7 +43,7 @@ struct RemoteEditingLifecycleTests {
     }
 
     @Test func reopeningShowsTheServersChangesButKeepsUnsentEdits() async throws {
-        let cache = try TestDirectory(), remote = try TestDirectory(), endpoint = uniqueEndpoint()
+        let endpoint = uniqueEndpoint()
         installFakeServer(endpoint)
         let file = try remote.file("page.html", contents: "old")
         let editing = RemoteEditing(folder: cache.url, openFile: { _ in }, retryDelay: 60)
@@ -51,7 +59,7 @@ struct RemoteEditingLifecycleTests {
     }
 
     @Test func reopeningRefusesALinkThatReplacedTheFileButWorksOffline() async throws {
-        let cache = try TestDirectory(), remote = try TestDirectory(), endpoint = uniqueEndpoint()
+        let endpoint = uniqueEndpoint()
         let server = installFakeServer(endpoint)
         let file = try remote.file("page.html", contents: "old"), other = try remote.file("secret.txt", contents: "somewhere else")
         var opened = 0
@@ -67,11 +75,10 @@ struct RemoteEditingLifecycleTests {
     }
 
     @Test func symbolicLinksAreNotOpenedForEditing() async throws {
-        let cache = try TestDirectory(), remote = try TestDirectory()
         let original = try remote.file("target.txt", contents: "KEEP")
         let link = remote.path("current.txt")
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: original)
-        let manager = editing(cache, server: FakeRemoteFileSystem())
+        let manager = editing()
         await #expect(throws: RemoteError.self) { try await manager.open(uniqueEndpoint().url(path: link.path)) }
         #expect(manager.sessions.isEmpty)
         #expect(try FileManager.default.destinationOfSymbolicLink(atPath: link.path) == original.path)
@@ -79,17 +86,14 @@ struct RemoteEditingLifecycleTests {
     }
 
     @Test func finishingUploadsTheLastSaveThenRemovesItsDirectory() async throws {
-        let cache = try TestDirectory(), remote = try TestDirectory()
-        let server = FakeRemoteFileSystem()
-        let manager = editing(cache, server: server)
+        let manager = editing()
         let original = try remote.file("session.json", contents: "v1")
         let local = try await manager.open(uniqueEndpoint().url(path: original.path))
         let session = try #require(manager.sessions.first)
         #expect((try FileManager.default.attributesOfItem(atPath: cache.url.path))[.posixPermissions] as? Int == 0o700)
         #expect(try cache.url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)
         #expect((try FileManager.default.attributesOfItem(atPath: session.directory.path))[.posixPermissions] as? Int == 0o700)
-        try "v2".write(to: local, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(5)], ofItemAtPath: local.path)
+        try saveEdit("v2", to: local)
         await manager.finishEditing()
         #expect(try String(contentsOf: original, encoding: .utf8) == "v2")
         #expect(manager.sessions.isEmpty && !FileOperations.exists(session.directory))
@@ -97,8 +101,7 @@ struct RemoteEditingLifecycleTests {
     }
 
     @Test func normalQuitCleansSynchronizedCopies() async throws {
-        let cache = try TestDirectory(), remote = try TestDirectory()
-        let manager = editing(cache, server: FakeRemoteFileSystem())
+        let manager = editing()
         let original = try remote.file("private.txt", contents: "SECRET")
         let local = try await manager.open(uniqueEndpoint().url(path: original.path))
         let delegate = FolderaAppDelegate()
@@ -110,17 +113,15 @@ struct RemoteEditingLifecycleTests {
     }
 
     @Test func finishingWaitsForAnUploadAlreadyInProgress() async throws {
-        let cache = try TestDirectory(), remote = try TestDirectory()
-        let started = EditingTestGate(), release = EditingTestGate()
+        let started = TestGate(), release = TestGate()
         let server = FakeRemoteFileSystem(beforeUpload: {
             await started.open()
             await release.wait()
         })
-        let manager = editing(cache, server: server)
+        let manager = editing(server)
         let original = try remote.file("page.txt", contents: "v1")
         let local = try await manager.open(uniqueEndpoint().url(path: original.path))
-        try "v2".write(to: local, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(5)], ofItemAtPath: local.path)
+        try saveEdit("v2", to: local)
         let upload = Task { await manager.uploadChanges() }
         await started.wait()
         var finished = false
@@ -138,15 +139,12 @@ struct RemoteEditingLifecycleTests {
     }
 
     @Test func unsentChangesSurviveQuitAndWaitForExplicitRecovery() async throws {
-        let cache = try TestDirectory(), remote = try TestDirectory()
-        let server = FakeRemoteFileSystem()
-        let manager = editing(cache, server: server)
+        let manager = editing()
         let original = try remote.file("page.txt", contents: "v1")
         let local = try await manager.open(uniqueEndpoint().url(path: original.path))
-        try "UNSENT".write(to: local, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(5)], ofItemAtPath: local.path)
+        try saveEdit("UNSENT", to: local)
         manager.prepareToQuit()
-        let restored = editing(cache, server: server)
+        let restored = editing()
         #expect(restored.hasRecoveredSessions && restored.pendingFiles == ["page.txt"])
         await restored.uploadNow()
         restored.prepareToQuit()
@@ -159,9 +157,8 @@ struct RemoteEditingLifecycleTests {
     }
 
     @Test func reopeningARecoveredFileResumesOnlyItsEditingCopy() async throws {
-        let cache = try TestDirectory(), remote = try TestDirectory()
-        let server = FakeRemoteFileSystem(), endpoint = uniqueEndpoint()
-        let manager = editing(cache, server: server)
+        let endpoint = uniqueEndpoint()
+        let manager = editing()
         let original = try remote.file("page.txt", contents: "SERVER")
         let other = try remote.file("other.txt", contents: "OTHER")
         let address = endpoint.url(path: original.path)
@@ -170,7 +167,7 @@ struct RemoteEditingLifecycleTests {
         try "UNSENT".write(to: local, atomically: true, encoding: .utf8)
         try "OTHER UNSENT".write(to: otherLocal, atomically: true, encoding: .utf8)
         manager.prepareToQuit()
-        let restored = editing(cache, server: server)
+        let restored = editing()
         await restored.uploadNow()
         #expect(try String(contentsOf: original, encoding: .utf8) == "SERVER")
         let reopened = try await restored.open(address)
@@ -190,8 +187,7 @@ struct RemoteEditingLifecycleTests {
     /// Editors and tools can rewrite a file and set its modification date back. The bytes are still new, so
     /// they're uploaded, and the copy isn't deleted as if it were synchronized.
     @Test func rewritesThatKeepTheModificationDateAreStillUploaded() async throws {
-        let cache = try TestDirectory(), remote = try TestDirectory()
-        let manager = editing(cache, server: FakeRemoteFileSystem())
+        let manager = editing()
         let original = try remote.file("notes.txt", contents: "v1")
         let local = try await manager.open(uniqueEndpoint().url(path: original.path))
         let modified = try #require(try FileManager.default.attributesOfItem(atPath: local.path)[.modificationDate] as? Date)
@@ -205,46 +201,23 @@ struct RemoteEditingLifecycleTests {
         #expect(manager.sessions.isEmpty)
     }
 
-    /// Records written before versions included more than a date can't vouch for their copy: it's kept for recovery.
-    @Test func olderRecordsKeepTheirCopiesForRecovery() async throws {
-        let cache = try TestDirectory(), remote = try TestDirectory()
-        let server = FakeRemoteFileSystem()
-        var manager: RemoteEditing? = editing(cache, server: server)
-        let original = try remote.file("old.txt", contents: "v1")
-        let local = try #require(await manager?.open(uniqueEndpoint().url(path: original.path)))
-        let session = try #require(manager?.sessions.first)
-        let metadata = session.directory.appendingPathComponent("session.json")
-        var record = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: metadata)) as? [String: Any])
-        record["uploadedVersion"] = Date().timeIntervalSinceReferenceDate
-        record["closed"] = true
-        try JSONSerialization.data(withJSONObject: record).write(to: metadata, options: .atomic)
-        manager = nil // ended without cleaning up
-        let restored = editing(cache, server: server)
-        #expect(restored.hasRecoveredSessions && FileOperations.exists(local))
-        restored.prepareToQuit()
-    }
-
     @Test func failedFinishRetainsTheOnlyUnsentCopy() async throws {
-        let cache = try TestDirectory(), remote = try TestDirectory()
-        let server = FakeRemoteFileSystem(), errors = ErrorCollector()
-        let manager = editing(cache, server: server)
+        let errors = ErrorCollector()
+        let manager = editing()
         let original = try remote.file("pending.txt", contents: "v1")
         let local = try await manager.open(uniqueEndpoint().url(path: original.path))
-        try "v2".write(to: local, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(5)], ofItemAtPath: local.path)
+        try saveEdit("v2", to: local)
         server.fail("upload", with: RemoteError.failed("offline"))
         await manager.finishEditing()
         manager.prepareToQuit()
         #expect(try String(contentsOf: original, encoding: .utf8) == "v1")
         #expect(try String(contentsOf: local, encoding: .utf8) == "v2")
         #expect(manager.pendingFiles == ["pending.txt"] && errors.errors.count == 1)
-        #expect(editing(cache, server: server).hasRecoveredSessions)
+        #expect(editing().hasRecoveredSessions)
     }
 
     @Test func startupCleansOnlyClosedCopiesWhoseVersionStillMatches() async throws {
-        let cache = try TestDirectory(), remote = try TestDirectory()
-        let server = FakeRemoteFileSystem()
-        var manager: RemoteEditing? = editing(cache, server: server)
+        var manager: RemoteEditing? = editing()
         let original = try remote.file("saved.txt", contents: "v1")
         let other = try remote.file("other/saved.txt", contents: "v1")
         let endpoint = uniqueEndpoint()
@@ -257,11 +230,10 @@ struct RemoteEditingLifecycleTests {
             record["closed"] = true
             try JSONSerialization.data(withJSONObject: record).write(to: metadata, options: .atomic)
         }
-        try "UNSENT".write(to: dirty, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(5)], ofItemAtPath: dirty.path)
+        try saveEdit("UNSENT", to: dirty)
         // Stop the first instance as if its process had ended without completing cleanup.
         manager = nil
-        let restored = editing(cache, server: server)
+        let restored = editing()
         #expect(!FileOperations.exists(unchanged))
         #expect(try String(contentsOf: dirty, encoding: .utf8) == "UNSENT")
         #expect(restored.sessions.count == 1 && restored.pendingFiles == ["saved.txt"])
@@ -269,34 +241,18 @@ struct RemoteEditingLifecycleTests {
     }
 
     @Test func untrackedFilesAndUnsafeRecoveryRecordsAreNotDeleted() throws {
-        let cache = try TestDirectory(), outside = try TestDirectory()
+        let outside = try TestDirectory()
         let original = try outside.file("keep.txt", contents: "KEEP")
         let legacy = try cache.file("legacy.txt", contents: "UNKNOWN UPLOAD STATE")
         let directory = try cache.folder(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory.appendingPathComponent("files"), withIntermediateDirectories: false)
         let record: [String: Any] = ["remote": "sftp://test@host/file", "name": "../../keep.txt", "closed": true]
         try JSONSerialization.data(withJSONObject: record).write(to: directory.appendingPathComponent("session.json"))
-        let restored = editing(cache, server: FakeRemoteFileSystem())
+        let restored = editing()
         restored.prepareToQuit()
         #expect(restored.sessions.isEmpty)
         #expect(try String(contentsOf: original, encoding: .utf8) == "KEEP")
         #expect(try String(contentsOf: legacy, encoding: .utf8) == "UNKNOWN UPLOAD STATE")
         #expect(FileOperations.exists(directory))
-    }
-}
-
-private actor EditingTestGate {
-    private var isOpen = false
-    private var waiting: [CheckedContinuation<Void, Never>] = []
-
-    func wait() async {
-        if isOpen { return }
-        await withCheckedContinuation { waiting.append($0) }
-    }
-
-    func open() {
-        isOpen = true
-        for continuation in waiting { continuation.resume() }
-        waiting.removeAll()
     }
 }

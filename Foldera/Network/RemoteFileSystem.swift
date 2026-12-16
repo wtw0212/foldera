@@ -64,7 +64,15 @@ nonisolated extension RemoteFileSystem {
     func unfollowedEntry(at path: String) async throws -> RemoteEntry? {
         let path = RemotePath.normalize(path)
         guard path != "/" else { return try await entry(at: path) }
-        return try await list(RemotePath.parent(of: path)).first { $0.path == path }
+        let items: [RemoteEntry]
+        do {
+            items = try await list(RemotePath.parent(of: path))
+        } catch RemoteError.notFound {
+            return nil // its folder is gone, and the item with it
+        }
+        // Two items can differ only in how "é" is spelled, and Swift calls those equal. A server that respells names itself
+        // still finds its item.
+        return items.first { $0.path.utf8.elementsEqual(path.utf8) } ?? items.first { $0.path == path }
     }
 
     /// A folder and the folders in it, one level at a time from the top, with their items. Linked folders aren't followed.
@@ -108,24 +116,13 @@ nonisolated extension RemoteFileSystem {
             .reduce(0) { $0 + ($1.isDirectory ? 0 : $1.size ?? 0) }
     }
 
-    /// "name", "name (2)", … like `FileOperations.uniqueURL`, but on the server.
+    /// A free path in `directory`, like `FileOperations.uniqueURL`.
     func uniquePath(named name: String, in directory: String, copySuffix: Bool = false, reserved: Set<String> = []) async throws -> String {
-        func isFree(_ path: String) async throws -> Bool {
-            if reserved.contains(RemotePath.name(of: path).lowercased()) { return false }
-            return try await entry(at: path) == nil
+        var names = FileOperations.candidateNames(name, copySuffix: copySuffix).makeIterator()
+        while true {
+            let candidate = names.next()!, path = RemotePath.join(directory, candidate)
+            if !reserved.contains(FileOperations.nameKey(candidate)), try await entry(at: path) == nil { return path }
         }
-        let candidate = RemotePath.join(directory, name)
-        if try await isFree(candidate) { return candidate }
-        let ext = (name as NSString).pathExtension
-        let stem = ext.isEmpty ? name : (name as NSString).deletingPathExtension
-        func make(_ base: String) -> String {
-            RemotePath.join(directory, ext.isEmpty ? base : "\(base).\(ext)")
-        }
-        let base = copySuffix ? "\(stem) - Copy" : stem
-        if copySuffix, try await isFree(make(base)) { return make(base) }
-        var index = 2
-        while try await !isFree(make("\(base) (\(index))")) { index += 1 }
-        return make("\(base) (\(index))")
     }
 }
 

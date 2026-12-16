@@ -95,8 +95,6 @@ struct FileViewInteractionTests {
         #expect(!table.validateUserInterfaceItem(copy) && !grid.validateMenuItem(copy))
         recorder.hasSelection = true
         #expect(table.validateUserInterfaceItem(copy) && grid.validateMenuItem(copy))
-        table.updateTrackingAreas(); table.updateTrackingAreas()
-        grid.updateTrackingAreas(); grid.updateTrackingAreas()
         #expect(table.columnsMaxX == table.bounds.width)
         #expect(table.acceptsPreviewPanelControl(nil) && grid.acceptsPreviewPanelControl(nil))
     }
@@ -104,8 +102,7 @@ struct FileViewInteractionTests {
     @Test func inlineRenameKeepsHiddenExtensionsAndCancelPreservesTheFile() async throws {
         let directory = try TestDirectory(), preferences = try TestPreferences()
         let url = try directory.file("before.txt", contents: "same bytes")
-        let tab = BrowserTab(url: directory.url, settings: AppSettings(defaults: preferences.defaults))
-        try await eventually { !tab.isLoading }
+        let tab = try await loadedTab(directory.url, settings: AppSettings(defaults: preferences.defaults))
         let field = NSTextField(), renamer = InlineRenamer()
         var editing = false, finishes = 0
         renamer.onFinish = { finishes += 1 }

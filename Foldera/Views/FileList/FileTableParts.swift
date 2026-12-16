@@ -40,48 +40,41 @@ final class FileRowView: NSTableRowView {
 // MARK: - Cells
 
 /// Name column cell: icon plus a label that becomes editable for inline rename.
-final class NameCellView: NSTableCellView {
+final class NameCellView: NSTableCellView, NameCell {
     static let identifier = NSUserInterfaceItemIdentifier("NameCell")
 
     let iconView = NSImageView()
-    let label = NSTextField(labelWithString: "")
+    let nameLabel = NSTextField(labelWithString: "")
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         identifier = Self.identifier
         iconView.imageScaling = .scaleProportionallyUpOrDown
         iconView.translatesAutoresizingMaskIntoConstraints = false
-        label.font = Theme.nsFont
-        label.textColor = Theme.text
-        label.lineBreakMode = .byTruncatingTail
-        label.cell?.isScrollable = false
-        label.cell?.wraps = false
-        label.translatesAutoresizingMaskIntoConstraints = false
+        nameLabel.font = Theme.nsFont
+        nameLabel.textColor = Theme.text
+        nameLabel.lineBreakMode = .byTruncatingTail
+        nameLabel.cell?.isScrollable = false
+        nameLabel.cell?.wraps = false
+        nameLabel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(iconView)
-        addSubview(label)
+        addSubview(nameLabel)
         imageView = iconView
-        textField = label
+        textField = nameLabel
         NSLayoutConstraint.activate([
             iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
             iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
             iconView.widthAnchor.constraint(equalToConstant: 16),
             iconView.heightAnchor.constraint(equalToConstant: 16),
-            label.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 8),
-            label.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -4),
-            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+            nameLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 8),
+            nameLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -4),
+            nameLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
-    func setEditing(_ editing: Bool) {
-        label.isEditable = editing
-        label.isSelectable = editing
-        label.isBordered = editing
-        label.drawsBackground = editing
-        label.backgroundColor = editing ? Theme.content : .clear
-        label.focusRingType = editing ? .default : .none
-    }
+    func setEditing(_ editing: Bool) { setNameEditable(editing) }
 }
 
 /// Plain text cell used by Date modified, Type and Size.
@@ -207,5 +200,26 @@ enum FileFormat {
     /// Status bar total: "1.24 MB" style, like Explorer's selection summary.
     static func totalSize(_ bytes: Int64) -> String {
         bytes.formatted(.byteCount(style: .binary).locale(L10n.locale))
+    }
+}
+
+extension [FileItem] {
+    /// The size of the files among these items together. Nil when there are only folders: theirs isn't known.
+    var fileSize: String? {
+        let sizes = lazy.filter { !$0.isNavigable }.map { $0.size ?? 0 }
+        return sizes.isEmpty ? nil : FileFormat.totalSize(sizes.reduce(0, +))
+    }
+}
+
+extension FileItem {
+    /// What the Details pane and the Properties alert tell about an item. A value not known is empty.
+    func properties(dimensions: String? = nil) -> [(title: String, value: String)] {
+        var properties: [(title: String, value: String)] = []
+        if let size = [self].fileSize { properties.append((L10n.text("Size"), size)) }
+        if let dimensions { properties.append((L10n.text("Dimensions"), dimensions)) }
+        properties.append((L10n.text("Date modified"), FileFormat.date(dateModified)))
+        properties.append((L10n.text("Date created"), FileFormat.date(dateCreated)))
+        properties.append((L10n.text("Location"), FileFormat.location(of: url)))
+        return properties
     }
 }

@@ -78,7 +78,7 @@ final class SFTPSites {
     init(defaults: UserDefaults = .standard, secrets: SecretStore = KeychainSecrets.shared) {
         self.defaults = defaults
         self.secrets = secrets
-        sites = defaults.data(forKey: Self.key).flatMap { try? JSONDecoder().decode([SFTPSite].self, from: $0) } ?? []
+        sites = defaults.list(forKey: Self.key)
     }
 
     /// Adds or updates a site. A nil password leaves the saved one alone; an empty one forgets it.
@@ -109,6 +109,6 @@ final class SFTPSites {
     func setPassphrase(_ passphrase: String?, for site: SFTPSite) { secrets.setSecret(passphrase, for: "passphrase:\(site.id)") }
 
     private func persist() {
-        defaults.set(try? JSONEncoder().encode(sites), forKey: Self.key)
+        defaults.setList(sites, forKey: Self.key)
     }
 }

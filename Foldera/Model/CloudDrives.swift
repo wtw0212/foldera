@@ -38,7 +38,7 @@ final class CloudDrives {
     init(defaults: UserDefaults = .standard, storageFolder: URL = CloudDrives.storageFolder) {
         self.defaults = defaults
         storage = storageFolder
-        added = (defaults.stringArray(forKey: Self.key) ?? []).map { URL(fileURLWithPath: $0).normalizedFileURL }
+        added = defaults.folders(forKey: Self.key) ?? []
         refresh()
         // Pick up drives set up while Foldera is running.
         observers.append(NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
@@ -108,7 +108,7 @@ final class CloudDrives {
     }
 
     private func save() {
-        defaults.set(added.map(\.path), forKey: Self.key)
+        defaults.setFolders(added, forKey: Self.key)
     }
 
     /// "OneDrive-Personal" → "OneDrive - Personal", "GoogleDrive-me@gmail.com" → "Google Drive - me@gmail.com".

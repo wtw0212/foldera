@@ -177,29 +177,11 @@ private struct FilePane: View {
             if tab.isNetwork {
                 NetworkView(model: model, tab: tab, onFocus: onFocus)
             } else if tab.isThisMac {
-                ThisMacView(
-                    tab: tab,
-                    openInNewTab: { model.newTab(url: $0) },
-                    openInBackgroundTab: { model.newTab(url: $0, activate: false) },
-                    onFocus: onFocus
-                )
+                ThisMacView(model: model, tab: tab, onFocus: onFocus)
             } else if tab.viewMode == .details {
-                detailsList(onFocus: onFocus)
+                FileListView(content: content(onFocus: onFocus), sort: tab.sort, rowHeight: settings.rowHeight, isSearchResults: tab.isSearchActive || tab.isRecent)
             } else {
-                FileGridView(
-                    tab: tab,
-                    mode: tab.viewMode,
-                    items: tab.visibleItems,
-                    selection: tab.selection,
-                    showExtensions: settings.showExtensions,
-                    cutURLs: clipboard.cutURLs,
-                    renameRequest: tab.renameRequest,
-                    focusToken: tab.focusListToken,
-                    openInNewTab: { model.newTab(url: $0) },
-                    openInBackgroundTab: { model.newTab(url: $0, activate: false) },
-                    onFocus: onFocus,
-                    takesFocus: takesFocus
-                )
+                FileGridView(content: content(onFocus: onFocus), mode: tab.viewMode)
             }
         }
         .overlay(alignment: .top) {
@@ -221,26 +203,21 @@ private struct FilePane: View {
         }
     }
 
-    private func detailsList(onFocus: @escaping () -> Void) -> some View {
-        FileListView(
+    private func content(onFocus: @escaping () -> Void) -> FileViewContent {
+        FileViewContent(
             tab: tab,
             items: tab.visibleItems,
             selection: tab.selection,
-            sort: tab.sort,
             showExtensions: settings.showExtensions,
-            rowHeight: settings.rowHeight,
             cutURLs: clipboard.cutURLs,
             renameRequest: tab.renameRequest,
             focusToken: tab.focusListToken,
-            isSearchResults: tab.isSearchActive || tab.isRecent,
             openInNewTab: { model.newTab(url: $0) },
             openInBackgroundTab: { model.newTab(url: $0, activate: false) },
             onFocus: onFocus,
-            takesFocus: takesFocus
+            takesFocus: !model.isDualPane || model.focusedPane == pane
         )
     }
-
-    private var takesFocus: Bool { !model.isDualPane || model.focusedPane == pane }
 
     private var emptyMessage: String? {
         guard !tab.isPage else { return nil }
@@ -271,14 +248,7 @@ struct VolumeEjectionBar: View {
                     Text(L10n.format("“%@” has been ejected. You can safely remove the device.", name))
                         .accessibilityIdentifier("safe-to-remove")
                     Spacer()
-                    Button {
-                        volumes.dismissEjectionNotice()
-                    } label: {
-                        Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
-                    }
-                    .buttonStyle(SubtleButtonStyle(padding: EdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4)))
-                    .accessibilityLabel(L10n.text("Dismiss"))
-                    .hint(L10n.text("Dismiss"))
+                    CloseButton(help: L10n.text("Dismiss")) { volumes.dismissEjectionNotice() }
                 }
             }
         }
@@ -305,13 +275,7 @@ private struct FullDiskAccessBar: View {
             Button(L10n.text("Open Settings")) { access.openSettings() }
                 .buttonStyle(SubtleButtonStyle())
                 .foregroundStyle(Theme.accent.swiftUI)
-            Button {
-                access.isBannerDismissed = true
-            } label: {
-                Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
-            }
-            .buttonStyle(SubtleButtonStyle(padding: EdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4)))
-            .hint(L10n.text("Don't show again"))
+            CloseButton(help: L10n.text("Don't show again")) { access.isBannerDismissed = true }
         }
         .font(Theme.font)
         .padding(.horizontal, 12)
@@ -334,7 +298,7 @@ private struct StatusBar: View {
                 separator
                 Text(L10n.format("items.selected", tab.selection.count))
                 if let size = selectedSize {
-                    Text(FileFormat.totalSize(size)).padding(.leading, 8)
+                    Text(size).padding(.leading, 8)
                 }
             }
             Spacer()
@@ -383,9 +347,8 @@ private struct StatusBar: View {
     }
 
     /// Explorer only shows a size when the selection is files only.
-    private var selectedSize: Int64? {
+    private var selectedSize: String? {
         let selected = tab.selectedItems
-        guard !selected.isEmpty, selected.allSatisfy({ !$0.isNavigable }) else { return nil }
-        return selected.reduce(0) { $0 + ($1.size ?? 0) }
+        return selected.contains(where: \.isNavigable) ? nil : selected.fileSize
     }
 }

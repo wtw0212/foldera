@@ -143,7 +143,9 @@ nonisolated final class SFTPFileSystem: RemoteFileSystem, @unchecked Sendable {
 
     func list(_ path: String) async throws -> [RemoteEntry] {
         let names = try await translate(path) { try await self.sftp.listDirectory(atPath: path) }
-        var entries = names.flatMap(\.components).filter { Self.isChildName($0.filename) }
+        // A name with "/" isn't an item of the folder: a broken or hostile server could send Delete or a download
+        // elsewhere with "../x", or back to the same folder forever.
+        var entries = names.flatMap(\.components).filter(\.filename.isItemName)
             .map { Self.entry(RemotePath.join(path, $0.filename), $0.attributes, longname: $0.longname) }
         // Links show what they point to, like Finder; deleting still removes only the link.
         let links = entries.indices.filter { entries[$0].isSymlink }
@@ -154,12 +156,6 @@ nonisolated final class SFTPFileSystem: RemoteFileSystem, @unchecked Sendable {
                                          size: target.size, modified: target.modified, permissions: target.permissions)
         }
         return entries
-    }
-
-    /// A name with "/" isn't an item of the folder: a broken or hostile server could send Delete or a download
-    /// elsewhere with "../x", or back to the same folder forever.
-    static func isChildName(_ name: String) -> Bool {
-        !name.isEmpty && name != "." && name != ".." && !name.contains("/") && !name.contains("\0")
     }
 
     func entry(at path: String) async throws -> RemoteEntry? {

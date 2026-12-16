@@ -24,18 +24,6 @@ enum RemoteDirectory {
 
 nonisolated extension FileItem {
     init(remote entry: RemoteEntry, endpoint: RemoteEndpoint) {
-        let name = entry.name
-        let type = TypeNames.shared(entry.isDirectory ? .folder : UTType(filenameExtension: (name as NSString).pathExtension))
-        url = endpoint.url(path: entry.path)
-        self.name = name
-        isDirectory = entry.isDirectory
-        isPackage = false
-        isVolume = false
-        isHidden = name.hasPrefix(".")
-        size = entry.isDirectory ? nil : entry.size
-        dateModified = entry.modified
-        dateCreated = nil
-        kind = entry.isDirectory ? "Folder" : type.name
-        contentType = type.type
+        self.init(url: endpoint.url(path: entry.path), listedAs: entry.name, isDirectory: entry.isDirectory, size: entry.size, modified: entry.modified)
     }
 }

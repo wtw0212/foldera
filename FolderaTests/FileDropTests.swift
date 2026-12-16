@@ -35,9 +35,9 @@ struct FileDropTests {
         let pasteboard = NSPasteboard(name: .init("FolderaDropTests-\(UUID())"))
         defer { pasteboard.releaseGlobally() }
         pasteboard.writeObjects([URL(fileURLWithPath: "/tmp/file.txt") as NSURL])
-        #expect(FileDrop.fileURLs(from: pasteboard) == [URL(fileURLWithPath: "/tmp/file.txt")])
+        #expect(ItemPasteboard.urls(from: pasteboard) == [URL(fileURLWithPath: "/tmp/file.txt")])
         pasteboard.clearContents()
         pasteboard.setString("plain text", forType: .string)
-        #expect(FileDrop.fileURLs(from: pasteboard).isEmpty)
+        #expect(ItemPasteboard.urls(from: pasteboard).isEmpty)
     }
 }

@@ -78,13 +78,12 @@ final class FolderaAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     static func confirmQuit(_ files: [String]) -> Bool {
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = L10n.format("%lld edited server files haven’t been uploaded", files.count)
-        alert.informativeText = files.prefix(5).joined(separator: "\n") + "\n\n"
-            + L10n.text("If you quit now, these changes are kept in Server Files for recovery and won’t reach the server. Use Resume Recovered Edits after reopening Foldera.")
-        alert.addButton(withTitle: L10n.text("Don’t Quit"))
-        alert.addButton(withTitle: L10n.text("Quit Anyway"))
+        let alert = NSAlert(
+            L10n.format("%lld edited server files haven’t been uploaded", files.count),
+            detail: files.prefix(5).joined(separator: "\n") + "\n\n"
+                + L10n.text("If you quit now, these changes are kept in Server Files for recovery and won’t reach the server. Use Resume Recovered Edits after reopening Foldera."),
+            buttons: [L10n.text("Don’t Quit"), L10n.text("Quit Anyway")]
+        )
         return alert.runModal() == .alertSecondButtonReturn
     }
 

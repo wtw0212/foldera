@@ -32,14 +32,20 @@ nonisolated enum AppLanguage: String, CaseIterable, Identifiable {
 enum L10n {
     static var locale: Locale { AppSettings.shared.language.locale }
 
+    /// Finding a language's bundle takes longer than finding the text in it.
+    nonisolated private static let bundles: [String: Bundle] = {
+        let languages = AppLanguage.allCases.filter { $0 != .system }.map(\.rawValue)
+        return Dictionary(uniqueKeysWithValues: languages.compactMap { language in
+            Bundle.main.path(forResource: language, ofType: "lproj").flatMap(Bundle.init(path:)).map { (language, $0) }
+        })
+    }()
+
     static func text(_ key: String) -> String {
         text(key, language: AppSettings.shared.language)
     }
 
     nonisolated static func text(_ key: String, language: AppLanguage) -> String {
-        let bundle = Bundle.main.path(forResource: language.localization, ofType: "lproj")
-            .flatMap(Bundle.init(path:)) ?? Bundle.main
-        return bundle.localizedString(forKey: key, value: key, table: nil)
+        (bundles[language.localization] ?? .main).localizedString(forKey: key, value: key, table: nil)
     }
 
     static func format(_ key: String, _ arguments: CVarArg...) -> String {

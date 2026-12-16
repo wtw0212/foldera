@@ -13,14 +13,14 @@ nonisolated struct ArchiveEntry: Hashable, Sendable {
     let size: Int64?
     let modified: Date?
 
-    var name: String { ArchiveLocation.name(of: path) }
-    var parent: String { ArchiveLocation.parent(of: path) }
+    var name: String { path.lastPathPart }
+    var parent: String { path.parentPath }
 
     /// Drops "/", "." and empty parts. Nil for names that climb out with "..": 7-Zip won't extract
     /// them where they say, so they can't be shown in a folder either.
     static func cleanPath(_ raw: String) -> String? {
         var parts: [Substring] = []
-        for part in raw.split(separator: "/", omittingEmptySubsequences: true) where part != "." {
+        for part in raw.pathParts where part != "." {
             if part == ".." { return nil }
             parts.append(part)
         }
@@ -78,9 +78,9 @@ nonisolated struct ArchiveLocation: Hashable, Sendable {
 
     var isRoot: Bool { path.isEmpty }
     /// The folder's name; the archive's own name at its top level.
-    var name: String { isRoot ? archive.lastPathComponent : Self.name(of: path) }
+    var name: String { isRoot ? archive.lastPathComponent : path.lastPathPart }
     /// The enclosing folder inside the archive; nil at the top level, whose parent is the archive's folder.
-    var parent: ArchiveLocation? { isRoot ? nil : ArchiveLocation(archive: archive, path: Self.parent(of: path)) }
+    var parent: ArchiveLocation? { isRoot ? nil : ArchiveLocation(archive: archive, path: path.parentPath) }
 
     func child(_ entry: ArchiveEntry) -> ArchiveLocation { ArchiveLocation(archive: archive, path: entry.path) }
 
@@ -88,7 +88,7 @@ nonisolated struct ArchiveLocation: Hashable, Sendable {
     var ancestors: [ArchiveLocation] {
         var result = [ArchiveLocation(archive: archive)]
         var current = ""
-        for part in path.split(separator: "/") {
+        for part in path.pathParts {
             current = current.isEmpty ? String(part) : current + "/" + part
             result.append(ArchiveLocation(archive: archive, path: current))
         }
@@ -97,13 +97,6 @@ nonisolated struct ArchiveLocation: Hashable, Sendable {
 
     /// "Wine.7z › Wine › Notes" style text for alerts and Copy as path: the archive's path, then the inside.
     var displayPath: String { isRoot ? archive.path : archive.path + "/" + path }
-
-    static func name(of path: String) -> String { path.split(separator: "/").last.map(String.init) ?? path }
-
-    static func parent(of path: String) -> String {
-        guard let slash = path.lastIndex(of: "/") else { return "" }
-        return String(path[..<slash])
-    }
 }
 
 nonisolated extension URL {
@@ -133,6 +126,21 @@ nonisolated struct ArchiveSignature: Hashable, Sendable {
     }
 }
 
+/// A path inside an archive, compared by its bytes: Swift calls both spellings of "é" equal, but an archive can hold an
+/// item under each.
+private nonisolated struct PathKey: Hashable, Sendable {
+    let path: String
+
+    init(_ path: String) { self.path = path }
+
+    static func == (a: PathKey, b: PathKey) -> Bool { a.path.utf8.elementsEqual(b.path.utf8) }
+
+    func hash(into hasher: inout Hasher) {
+        var path = path
+        path.withUTF8 { hasher.combine(bytes: UnsafeRawBufferPointer($0)) }
+    }
+}
+
 /// Archive listings for browsing, and the passwords typed for them this session (in memory only). A listing is read once
 /// and kept, while the archive file is unchanged, as long as a tab holds it and for `keepTime` after that or its last use.
 nonisolated final class ArchiveCatalog: @unchecked Sendable {
@@ -142,10 +150,10 @@ nonisolated final class ArchiveCatalog: @unchecked Sendable {
         fileprivate let key: String
         fileprivate let signature: ArchiveSignature
         /// Every item, including folders that only appear as part of other items' paths, by folder.
-        fileprivate let children: [String: [ArchiveEntry]]
-        fileprivate let entries: [String: ArchiveEntry]
+        fileprivate let children: [PathKey: [ArchiveEntry]]
+        fileprivate let entries: [PathKey: ArchiveEntry]
 
-        fileprivate init(key: String, signature: ArchiveSignature, children: [String: [ArchiveEntry]], entries: [String: ArchiveEntry]) {
+        fileprivate init(key: String, signature: ArchiveSignature, children: [PathKey: [ArchiveEntry]], entries: [PathKey: ArchiveEntry]) {
             (self.key, self.signature, self.children, self.entries) = (key, signature, children, entries)
         }
     }
@@ -204,22 +212,22 @@ nonisolated final class ArchiveCatalog: @unchecked Sendable {
     /// and no (right) password is known yet.
     func children(of location: ArchiveLocation) throws -> [ArchiveEntry] {
         let listing = try self.listing(for: location.archive)
-        guard location.isRoot || listing.entries[location.path]?.isDirectory == true else {
+        guard location.isRoot || listing.entries[PathKey(location.path)]?.isDirectory == true else {
             throw CocoaError(.fileNoSuchFile, userInfo: [NSFilePathErrorKey: location.displayPath])
         }
-        return listing.children[location.path] ?? []
+        return listing.children[PathKey(location.path)] ?? []
     }
 
     /// Bytes unpacked when extracting `paths` (with everything in the folders among them), or the whole
     /// archive when `paths` is empty. Nil when the listing can't be read, e.g. without its password.
     func unpackedSize(of paths: [String], in archive: URL) -> Int64? {
         guard let listing = try? listing(for: archive) else { return nil }
-        let chosen = Set(paths)
+        let chosen = Set(paths.map(PathKey.init))
         return listing.entries.values.reduce(0) { total, entry in
             guard !entry.isDirectory, let size = entry.size else { return total }
             var path = entry.path
-            while !chosen.isEmpty, !chosen.contains(path) {
-                path = ArchiveLocation.parent(of: path)
+            while !chosen.isEmpty, !chosen.contains(PathKey(path)) {
+                path = path.parentPath
                 if path.isEmpty { return total }
             }
             return total + size
@@ -228,7 +236,7 @@ nonisolated final class ArchiveCatalog: @unchecked Sendable {
 
     /// The listed item at `path`, if the archive has been read.
     func entry(_ path: String, in archive: URL) -> ArchiveEntry? {
-        listing(of: archive)?.entries[path]
+        listing(of: archive)?.entries[PathKey(path)]
     }
 
     private func listing(for archive: URL) throws -> Listing {
@@ -246,41 +254,31 @@ nonisolated final class ArchiveCatalog: @unchecked Sendable {
     }
 
     private static func index(_ listed: [ArchiveEntry], key: String, signature: ArchiveSignature) -> Listing {
-        var entries = [String: ArchiveEntry](minimumCapacity: listed.count)
-        for entry in listed where entries[entry.path] == nil || entry.isDirectory {
-            entries[entry.path] = entry
+        var entries = [PathKey: ArchiveEntry](minimumCapacity: listed.count)
+        for entry in listed where entry.isDirectory || entries[PathKey(entry.path)] == nil {
+            entries[PathKey(entry.path)] = entry
         }
         // Zips often leave folders out and only list the files in them.
         for entry in listed {
             var parent = entry.parent
-            // 7-Zip finds the folders of "./a/b.txt" only as "./a".
-            let prefix = entry.rawPath.hasSuffix(entry.path) ? entry.rawPath.dropLast(entry.path.count) : ""
-            while !parent.isEmpty, entries[parent] == nil {
-                entries[parent] = ArchiveEntry(rawPath: prefix + parent, path: parent, isDirectory: true, isSymlink: false, size: nil, modified: nil)
-                parent = ArchiveLocation.parent(of: parent)
+            while !parent.isEmpty, entries[PathKey(parent)] == nil {
+                // 7-Zip finds the folders of "./a/b.txt" only as "./a".
+                let raw = entry.rawPath.utf8, path = entry.path.utf8
+                let prefix = raw.suffix(path.count).elementsEqual(path) ? String(entry.rawPath.prefix(upTo: raw.index(raw.endIndex, offsetBy: -path.count))) : ""
+                entries[PathKey(parent)] = ArchiveEntry(rawPath: prefix + parent, path: parent, isDirectory: true, isSymlink: false, size: nil, modified: nil)
+                parent = parent.parentPath
             }
         }
-        var children: [String: [ArchiveEntry]] = [:]
-        for entry in entries.values { children[entry.parent, default: []].append(entry) }
+        var children: [PathKey: [ArchiveEntry]] = [:]
+        for entry in entries.values { children[PathKey(entry.parent), default: []].append(entry) }
         return Listing(key: key, signature: signature, children: children, entries: entries)
     }
 }
 
 nonisolated extension FileItem {
     init(archiveEntry entry: ArchiveEntry, in archive: URL) {
-        let name = entry.name
-        let type = TypeNames.shared(entry.isDirectory ? .folder : UTType(filenameExtension: (name as NSString).pathExtension))
-        url = ArchiveLocation(archive: archive, path: entry.path).url
-        self.name = name
-        isDirectory = entry.isDirectory
-        isPackage = false
-        isVolume = false
-        isHidden = name.hasPrefix(".")
-        size = entry.size
-        dateModified = entry.modified
-        dateCreated = nil
-        kind = entry.isDirectory ? "Folder" : type.name
-        contentType = type.type
+        self.init(url: ArchiveLocation(archive: archive, path: entry.path).url, listedAs: entry.name,
+                  isDirectory: entry.isDirectory, size: entry.size, modified: entry.modified)
     }
 }
 
@@ -319,8 +317,9 @@ nonisolated enum ArchiveDirectory {
                         progress: TransferProgress? = nil, totalBytes: Int64 = 0) throws -> [URL] {
         var seen: [String: Int] = [:]
         let numbers = locations.map { location in
-            seen[location.path.lowercased(), default: 0] += 1
-            return seen[location.path.lowercased()]!
+            let key = FileOperations.nameKey(location.path)
+            seen[key, default: 0] += 1
+            return seen[key]!
         }
         for number in Set(numbers).sorted() {
             let names = zip(locations, numbers).filter { $1 == number }.map { catalog.entry($0.0.path, in: archive)?.rawPath ?? $0.0.path }

@@ -16,10 +16,8 @@ struct CommandBar: View {
     var body: some View {
         HStack(spacing: 2) {
             MenuButton(help: L10n.text("Create a new item in the current location")) {
-                let menu = NSMenu()
-                menu.add(L10n.text("Folder"), symbol: "folder") { tab.newFolder() }
-                menu.addSeparator()
-                menu.add(L10n.text("Text Document"), symbol: "doc.text") { tab.newTextDocument() }
+                let menu = ContextMenus.newMenu(tab: tab)
+                menu.insertItem(.separator(), at: 1) // sets folders apart, as Explorer's command bar does
                 return menu
             } label: {
                 labeled(L10n.text("New"), symbol: "add_circle_filled", tint: Theme.accent.swiftUI, dropdown: true)
@@ -58,7 +56,7 @@ struct CommandBar: View {
             VerticalSeparator()
 
             MenuButton(help: L10n.text("Sort items")) {
-                sortMenu()
+                ContextMenus.sortMenu(tab: tab)
             } label: {
                 labeled(L10n.text("Sort"), symbol: "arrow_sort_regular", dropdown: true)
             }
@@ -71,24 +69,18 @@ struct CommandBar: View {
 
             VerticalSeparator()
 
-            if tab.isInsideArchive {
+            if tab.isInsideArchive || !tab.selectedArchives.isEmpty {
                 Button {
-                    tab.extractFromArchiveChoosingDestination()
+                    if tab.isInsideArchive {
+                        tab.extractFromArchiveChoosingDestination()
+                    } else {
+                        tab.extractChoosingDestination(tab.selectedArchives)
+                    }
                 } label: {
                     labeled(L10n.text("Extract"), symbol: "folder_zip_regular")
                 }
                 .buttonStyle(SubtleButtonStyle())
-                .hint(tab.hasSelection ? L10n.text("Extract the selected items to a folder you choose")
-                                       : L10n.text("Extract everything in this archive to a folder you choose"))
-                .accessibilityIdentifier("extract-archive")
-            } else if !tab.selectedArchives.isEmpty {
-                Button {
-                    tab.extractSelectionChoosingDestination()
-                } label: {
-                    labeled(L10n.text("Extract"), symbol: "folder_zip_regular")
-                }
-                .buttonStyle(SubtleButtonStyle())
-                .hint(L10n.text("Extract the selected archive to a folder you choose"))
+                .hint(extractHint)
                 .accessibilityIdentifier("extract-archive")
             }
 
@@ -128,6 +120,12 @@ struct CommandBar: View {
         .frame(height: 44)
     }
 
+    private var extractHint: String {
+        guard tab.isInsideArchive else { return L10n.text("Extract the selected archive to a folder you choose") }
+        return tab.hasSelection ? L10n.text("Extract the selected items to a folder you choose")
+                                : L10n.text("Extract everything in this archive to a folder you choose")
+    }
+
     private func labeled(_ title: String, symbol: String, tint: Color? = nil, dropdown: Bool = false) -> some View {
         HStack(spacing: 6) {
             AppIcon(name: symbol)
@@ -141,19 +139,6 @@ struct CommandBar: View {
         .frame(height: 18)
     }
 
-    func sortMenu() -> NSMenu {
-        let menu = NSMenu()
-        for field in SortField.allCases {
-            menu.add(field.title, checked: tab.sort.field == field) {
-                tab.sort.field = field
-            }
-        }
-        menu.addSeparator()
-        menu.add(L10n.text("Ascending"), checked: tab.sort.ascending) { tab.sort.ascending = true }
-        menu.add(L10n.text("Descending"), checked: !tab.sort.ascending) { tab.sort.ascending = false }
-        return menu
-    }
-
     func viewMenu() -> NSMenu {
         let menu = NSMenu()
         for mode in ViewMode.allCases {
@@ -165,8 +150,6 @@ struct CommandBar: View {
         menu.add(L10n.text("Compact view"), symbol: "arrow.down.right.and.arrow.up.left", checked: settings.compactView) {
             settings.compactView.toggle()
         }
-        let show = NSMenuItem(title: L10n.text("Show"), action: nil, keyEquivalent: "")
-        show.image = NSImage(systemSymbolName: "eye", accessibilityDescription: nil)
         let showMenu = NSMenu()
         showMenu.add(L10n.text("Navigation pane"), checked: settings.showNavigationPane) { settings.showNavigationPane.toggle() }
         showMenu.add(L10n.text("Details pane"), checked: settings.sidePane == .details) { settings.toggle(.details) }
@@ -174,16 +157,13 @@ struct CommandBar: View {
         showMenu.addSeparator()
         showMenu.add(L10n.text("File name extensions"), checked: settings.showExtensions) { settings.showExtensions.toggle() }
         showMenu.add(L10n.text("Hidden items"), checked: settings.showHiddenFiles) { settings.showHiddenFiles.toggle() }
-        show.submenu = showMenu
-        menu.addItem(show)
-        let columns = NSMenuItem(title: L10n.text("Columns"), action: nil, keyEquivalent: "")
+        menu.add(L10n.text("Show"), symbol: "eye", submenu: showMenu)
         let columnMenu = NSMenu()
         for column in FileColumn.allCases where column != .location || tab.isSearchActive || tab.isRecent {
             let item = columnMenu.add(column.title, checked: column == .name || !tab.columns.hidden.contains(column)) { tab.columns.toggle(column) }
             item.isEnabled = column != .name
         }
-        columns.submenu = columnMenu
-        menu.addItem(columns)
+        menu.add(L10n.text("Columns"), submenu: columnMenu)
         return menu
     }
 

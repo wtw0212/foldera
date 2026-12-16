@@ -17,7 +17,7 @@ final class RemoteConnections {
     @ObservationIgnored private var pending: [RemoteEndpoint: Readiness] = [:]
     @ObservationIgnored private var generations: [RemoteEndpoint: Int] = [:]
     @ObservationIgnored private let connector: (RemoteEndpoint) async throws -> any RemoteFileSystem
-    /// Replacements whose old item still sits under a backup name (see `commit(_:to:on:replacing:isStaging:)`).
+    /// Replacements whose old item still sits under a backup name (see `commit(_:to:on:replacing:stagingDirectory:)`).
     @ObservationIgnored let journal: SwapJournal
     @ObservationIgnored var swapsInFlight: Set<PendingSwap> = []
     /// Makes the private staging and backup directory names unique. Tests replace it to force collisions.
@@ -104,6 +104,16 @@ final class RemoteConnections {
     /// not have happened (a folder created but not acknowledged), so the error is reported instead, and
     /// the next operation reconnects.
     func perform<T>(_ endpoint: RemoteEndpoint, _ body: (any RemoteFileSystem) async throws -> T) async throws -> T {
+        try await run(endpoint, repeats: false, body)
+    }
+
+    /// Runs a read (listing, details, download), reconnecting and trying once more if the connection had
+    /// silently dropped. Only for work that changes nothing on the server.
+    func read<T>(_ endpoint: RemoteEndpoint, _ body: (any RemoteFileSystem) async throws -> T) async throws -> T {
+        try await run(endpoint, repeats: true, body)
+    }
+
+    private func run<T>(_ endpoint: RemoteEndpoint, repeats: Bool, _ body: (any RemoteFileSystem) async throws -> T) async throws -> T {
         let generation = generations[endpoint, default: 0]
         let system = try await fileSystem(for: endpoint)
         do {
@@ -112,24 +122,9 @@ final class RemoteConnections {
             let live = await system.isConnected
             try checkGeneration(generation, for: endpoint)
             if !live { drop(endpoint, matching: system) }
-            throw error
+            if live || !repeats { throw error }
         }
-    }
-
-    /// Runs a read (listing, details, download), reconnecting and trying once more if the connection had
-    /// silently dropped. Only for work that changes nothing on the server.
-    func read<T>(_ endpoint: RemoteEndpoint, _ body: (any RemoteFileSystem) async throws -> T) async throws -> T {
-        let generation = generations[endpoint, default: 0]
-        let system = try await fileSystem(for: endpoint)
-        do {
-            return try await body(system)
-        } catch {
-            let live = await system.isConnected
-            try checkGeneration(generation, for: endpoint)
-            guard !live else { throw error }
-            drop(endpoint, matching: system)
-            return try await body(try await fileSystem(for: endpoint))
-        }
+        return try await body(try await fileSystem(for: endpoint))
     }
 
     /// Closes the connection. Tabs showing the server leave it, so a click there doesn't sign in again.
@@ -246,32 +241,20 @@ struct SFTPLogin {
     }
 
     private static func askUser(_ prompt: Prompt) -> Answer? {
-        let alert = NSAlert()
-        switch prompt {
-        case .password(let endpoint, let retry):
-            alert.messageText = L10n.format("Enter the password for %@", endpoint.displayName)
-            alert.informativeText = retry ? L10n.text("The password was not accepted. Try again.") : L10n.text("The server asks for a password.")
-        case .passphrase(let path, let retry):
-            alert.messageText = L10n.format("Enter the passphrase for “%@”", (path as NSString).lastPathComponent)
-            alert.informativeText = retry ? L10n.text("The passphrase is incorrect. Try again.") : L10n.text("This private key is protected with a passphrase.")
-        }
-        alert.alertStyle = {
-            if case .password(_, true) = prompt { return .warning }
-            if case .passphrase(_, true) = prompt { return .warning }
-            return .informational
-        }()
-        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
         let remember = NSButton(checkboxWithTitle: L10n.text("Remember in Keychain"), target: nil, action: nil)
         remember.state = .on
-        let stack = NSStackView(views: [field, remember])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.frame = NSRect(x: 0, y: 0, width: 260, height: 52)
-        alert.accessoryView = stack
-        alert.addButton(withTitle: L10n.text("Connect"))
-        alert.addButton(withTitle: L10n.text("Cancel"))
-        alert.window.initialFirstResponder = field
-        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
-        return Answer(secret: field.stringValue, remember: remember.state == .on)
+        let message: String, detail: String, isRetry: Bool
+        switch prompt {
+        case .password(let endpoint, let retry):
+            message = L10n.format("Enter the password for %@", endpoint.displayName)
+            detail = retry ? L10n.text("The password was not accepted. Try again.") : L10n.text("The server asks for a password.")
+            isRetry = retry
+        case .passphrase(let path, let retry):
+            message = L10n.format("Enter the passphrase for “%@”", (path as NSString).lastPathComponent)
+            detail = retry ? L10n.text("The passphrase is incorrect. Try again.") : L10n.text("This private key is protected with a passphrase.")
+            isRetry = retry
+        }
+        return NSAlert.askPassword(message, detail: detail, isRetry: isRetry, action: L10n.text("Connect"), option: remember)
+            .map { Answer(secret: $0, remember: remember.state == .on) }
     }
 }

@@ -26,7 +26,8 @@ enum StandardLocations {
         return Location(url: url, title: "iCloud Drive", symbol: "cloud_filled", tint: Color(nsColor: .init(hex: 0x3D9BE9)))
     }
 
-    static var pinned: [Location] {
+    /// Looked up once: the navigation pane compares every pin with every one of these each time it draws.
+    private static let folders: [(url: URL, title: String, symbol: String, tint: UInt32)] = {
         let entries: [(FileManager.SearchPathDirectory, String, String, UInt32)] = [
             (.desktopDirectory, "Desktop", "desktop_filled", 0x3A86D9),
             (.downloadsDirectory, "Downloads", "arrow_circle_down_filled", 0x2E9D57),
@@ -39,8 +40,18 @@ enum StandardLocations {
         return entries.compactMap { directory, title, symbol, tint in
             let domain: FileManager.SearchPathDomainMask = directory == .applicationDirectory ? .localDomainMask : .userDomainMask
             guard let url = fileManager.urls(for: directory, in: domain).first else { return nil }
-            return Location(url: url, title: L10n.text(title), symbol: symbol, tint: Color(nsColor: .init(hex: tint)))
+            return (url.normalizedFileURL, title, symbol, tint)
         }
+    }()
+
+    static var pinned: [Location] {
+        folders.map { Location(url: $0.url, title: L10n.text($0.title), symbol: $0.symbol, tint: Color(nsColor: .init(hex: $0.tint))) }
+    }
+
+    static func at(_ url: URL) -> Location? {
+        let url = url.normalizedFileURL
+        if url == home.url.normalizedFileURL { return home }
+        return folders.firstIndex { $0.url == url }.map { pinned[$0] }
     }
 }
 

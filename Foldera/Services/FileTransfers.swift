@@ -85,6 +85,15 @@ nonisolated struct TransferResult: Sendable {
     var consumedCutSources: [URL] = []
     /// Failure/cancellation can coexist with committed items above.
     var error: Error?
+
+    /// Takes over what a failed copy or move left behind. False when that is nothing.
+    nonisolated fileprivate mutating func keep(_ remaining: FileChange?) -> Bool {
+        let copies = remaining?.createdURLs ?? [], cleanups = remaining?.moveCleanups ?? []
+        created += copies
+        moveCleanups += cleanups
+        results += copies + cleanups.map(\.completeCopy)
+        return !copies.isEmpty || !cleanups.isEmpty
+    }
 }
 
 /// Runs copies and moves with progress and Explorer-style conflict handling.
@@ -116,59 +125,35 @@ final class FileTransfers {
 
     /// Copies or moves `sources` into `directory`, returning committed changes alongside any failure.
     func run(_ kind: FileTransfer.Kind, _ sources: [URL], into directory: URL) async -> TransferResult {
+        let directory = directory.normalizedFileURL
+        var sources = sources.map(\.normalizedFileURL)
+        if kind == .move { sources = FileOperations.contentsFirst(sources) }
         if directory.isRemote || sources.contains(where: \.isRemote) {
             return await RemoteTransfers(transfers: self).run(kind, sources, into: directory)
         }
-        let empty = TransferResult()
-        let directory = directory.normalizedFileURL
-        let sources = sources.map(\.normalizedFileURL)
+        guard var planner = TransferPlanner(kind, sources, into: directory, uniqueURL: {
+            FileOperations.uniqueURL(named: $0, in: directory, copySuffix: $1, reserved: $2)
+        }) else { return TransferResult() }
 
-        if let source = sources.first(where: { FileOperations.contains($0, directory) }) {
-            Self.alert(
-                L10n.text("The destination folder is a subfolder of the source folder."),
-                detail: L10n.format(kind == .copy ? "“%@” can’t be copied into itself." : "“%@” can’t be moved into itself.", source.lastPathComponent)
-            )
-            return empty
-        }
-
-        // Plan: pick destination names and ask about conflicts.
-        var plan: [PlanItem] = []
-        let conflicts = ConflictResolver(kind: kind, destination: directory)
-        // Search results can hold the same name from several folders; a later one must not replace an earlier one.
-        var reserved: Set<String> = []
-        for source in sources {
-            let sameFolder = FileOperations.isSameDirectory(source.deletingLastPathComponent(), directory)
-            if sameFolder && kind == .move { continue }
-            var destination = directory.appendingPathComponent(source.lastPathComponent)
-            var replaceExisting = false
-            if sameFolder {
-                destination = FileOperations.uniqueURL(named: source.lastPathComponent, in: directory, copySuffix: true, reserved: reserved)
-            } else if reserved.contains(source.lastPathComponent.lowercased()) {
-                destination = FileOperations.uniqueURL(named: source.lastPathComponent, in: directory, reserved: reserved)
-            } else if FileOperations.exists(destination) {
-                switch conflicts.resolve(name: source.lastPathComponent, remaining: sources.count) {
-                case .replace: replaceExisting = true
-                case .keepBoth: destination = FileOperations.uniqueURL(named: source.lastPathComponent, in: directory, reserved: reserved)
-                case .skip: continue
-                case .cancel: return TransferResult(error: CopyEngine.Cancelled())
-                }
-            }
-            reserved.insert(destination.lastPathComponent.lowercased())
-            plan.append(Self.planItem(kind, source: source, destination: destination, replaceExisting: replaceExisting))
-        }
-        guard !plan.isEmpty else { return empty }
-
-        let transfer = FileTransfer(kind: kind, itemCount: plan.count, source: sources[0].deletingLastPathComponent(), destination: directory)
         do {
+            var plan: [PlanItem] = []
+            for source in sources where !planner.staysPut(source) {
+                let isTaken = FileOperations.exists(directory.appendingPathComponent(source.lastPathComponent))
+                guard let place = try await planner.place(source, isTaken: isTaken) else { continue }
+                plan.append(Self.planItem(kind, source: source, destination: place.destination, replaceExisting: place.replacesExisting))
+            }
+            guard !plan.isEmpty else { return TransferResult() }
+
+            let transfer = FileTransfer(kind: kind, itemCount: plan.count, source: sources[0].deletingLastPathComponent(), destination: directory)
             let result = try await track(transfer, preparing: { [plan] progress in
                 try Self.totalBytes(plan, progress: progress)
             }) { [plan] progress in
                 Self.execute(plan, progress: progress)
             }
-            if let error = result.error, !(error is CopyEngine.Cancelled) { BrowserTab.present(error) }
+            if let error = result.error, !error.isCancellation { BrowserTab.present(error) }
             return result
         } catch {
-            if !(error is CopyEngine.Cancelled) { BrowserTab.present(error) }
+            if !error.isCancellation { BrowserTab.present(error) }
             return TransferResult(error: error)
         }
     }
@@ -183,57 +168,35 @@ final class FileTransfers {
             }
             progress.setCurrentName(item.source.lastPathComponent)
             var replacement: (original: URL, trashed: URL)?
-            var destinationCreated = false
             do {
-                if item.replaceExisting {
-                    var trashed: NSURL?
-                    try FileManager.default.trashItem(at: item.destination, resultingItemURL: &trashed)
-                    if let trashed {
-                        let pair = (original: item.destination, trashed: trashed as URL)
-                        replacement = pair
-                        result.replaced.append(pair)
-                    }
+                if item.replaceExisting, let trashed = try FileOperations.moveToTrash(item.destination) {
+                    let pair = (original: item.destination, trashed: trashed)
+                    replacement = pair
+                    result.replaced.append(pair)
                 }
                 if progress.isCancelled { throw CopyEngine.Cancelled() }
                 let size = item.isRename ? 0 : try CopyEngine.size(of: item.source, progress: progress)
                 if item.isRename || item.deleteSourceAfterCopy {
                     try FileOperations.moveItem(item.source, to: item.destination, progress: progress, baseBytes: base, allowRename: item.isRename, fileManager: fileManager)
                     result.moved.append((item.source, item.destination))
-                    result.results.append(item.destination)
                 } else {
                     try CopyEngine.copy(item.source, to: item.destination, progress: progress, baseBytes: base)
-                    destinationCreated = true
                     result.created.append(item.destination)
-                    result.results.append(item.destination)
                 }
+                result.results.append(item.destination)
                 base += size
                 progress.setCompleted(base)
             } catch {
-                result.error = (error as? FileChange.Failure)?.cause ?? error
-                if let failure = error as? FileChange.Failure, case .created(let urls) = failure.remaining {
-                    destinationCreated = !urls.isEmpty
-                    result.created += urls
-                    result.results += urls
-                }
-                if let failure = error as? FileChange.Failure, case .moveCleanupPending(let source, let completeCopy) = failure.remaining {
-                    destinationCreated = true
-                    result.moveCleanups.append((source, completeCopy))
-                    result.results.append(completeCopy)
-                    result.consumedCutSources.append(source)
-                }
+                let failure = error as? FileChange.Failure
+                result.error = failure?.cause ?? error
+                result.consumedCutSources += failure?.remaining.moveCleanups.map(\.source) ?? []
+                let destinationCreated = result.keep(failure?.remaining)
                 if let replacement, !destinationCreated {
                     do {
                         try FileOperations.moveItem(replacement.trashed, to: replacement.original, fileManager: fileManager)
                         result.replaced.removeLast()
                     } catch {
-                        if let failure = error as? FileChange.Failure, case .created(let urls) = failure.remaining {
-                            result.created += urls
-                            result.results += urls
-                        }
-                        if let failure = error as? FileChange.Failure {
-                            result.moveCleanups += failure.remaining.moveCleanups
-                            result.results += failure.remaining.moveCleanups.map(\.completeCopy)
-                        }
+                        _ = result.keep((error as? FileChange.Failure)?.remaining)
                         result.error = FileChange.Failure(cause: error, remaining: .trashed([replacement]))
                     }
                 }
@@ -246,41 +209,107 @@ final class FileTransfers {
     /// Runs `work` off the main actor while the progress window shows `transfer`.
     func track<T: Sendable>(_ transfer: FileTransfer, totalBytes: Int64 = 0, preparing: (@Sendable (TransferProgress) throws -> Int64)? = nil, _ work: @escaping @Sendable (TransferProgress) throws -> T) async throws -> T {
         transfer.isPreparing = preparing != nil
-        begin(transfer)
-        defer { end(transfer) }
+        return try await showing(transfer) {
+            let total = if let preparing {
+                try await Task.detached(priority: .userInitiated) { [progress = transfer.progress] in try preparing(progress) }.value
+            } else { totalBytes }
+            if transfer.isCancelled { throw CopyEngine.Cancelled() }
+            transfer.startProgress(totalBytes: total)
+            return try await Task.detached(priority: .userInitiated) { [progress = transfer.progress] in try work(progress) }.value
+        }
+    }
+
+    /// Keeps `transfer` in the progress window, up to date, while `work` runs.
+    func showing<T>(_ transfer: FileTransfer, _ work: () async throws -> T) async rethrows -> T {
+        active.append(transfer)
+        TransferWindow.shared.scheduleShow()
         let ticker = Task {
             while !Task.isCancelled {
                 transfer.refresh()
                 try? await Task.sleep(for: .milliseconds(100))
             }
         }
-        defer { ticker.cancel(); transfer.refresh() }
-        let total = if let preparing {
-            try await Task.detached(priority: .userInitiated) { [progress = transfer.progress] in try preparing(progress) }.value
-        } else { totalBytes }
-        if transfer.isCancelled { throw CopyEngine.Cancelled() }
-        transfer.startProgress(totalBytes: total)
-        let worker = Task.detached(priority: .userInitiated) { [progress = transfer.progress] in try work(progress) }
-        return try await worker.value
-    }
-
-    /// Shows a transfer in the progress window until `end`.
-    func begin(_ transfer: FileTransfer) {
-        active.append(transfer)
-        TransferWindow.shared.scheduleShow()
-    }
-
-    func end(_ transfer: FileTransfer) {
-        active.removeAll { $0.id == transfer.id }
-        TransferWindow.shared.hideIfIdle()
+        defer {
+            ticker.cancel()
+            transfer.refresh()
+            active.removeAll { $0.id == transfer.id }
+            TransferWindow.shared.hideIfIdle()
+        }
+        return try await work()
     }
 
     static func alert(_ message: String, detail: String) {
-        let alert = NSAlert()
-        alert.messageText = message
-        alert.informativeText = detail
-        alert.alertStyle = .warning
-        alert.runModal()
+        NSAlert(message, detail: detail).runModal()
+    }
+}
+
+/// Picks where each item of one copy or move goes, the same way on this Mac and on a server.
+struct TransferPlanner {
+    /// Finds a free URL in the folder for a name. `reserved` holds the keys (see `FileOperations.nameKey`) of more names to avoid.
+    typealias UniqueURL = (_ name: String, _ copySuffix: Bool, _ reserved: Set<String>) async throws -> URL
+
+    let kind: FileTransfer.Kind
+    private let directory: URL
+    private let itemCount: Int
+    private let conflicts: ConflictResolver
+    private let uniqueURL: UniqueURL
+    /// The sources that are in the folder already.
+    private let itemsInFolder: Set<URL>
+    /// Search results can hold the same name from several folders: a later one must not replace an earlier one, nor any of them
+    /// one that is in the folder already, which may not have had its turn.
+    private var reserved: Set<String>
+
+    /// Nil, once the user has been told, when the folder is one of `sources` or inside one: that can't go into itself.
+    init?(
+        _ kind: FileTransfer.Kind, _ sources: [URL], into directory: URL, conflicts: ConflictResolver? = nil,
+        alert: (String, String) -> Void = { FileTransfers.alert($0, detail: $1) }, uniqueURL: @escaping UniqueURL
+    ) {
+        if let source = sources.first(where: { RemoteTransfers.contains($0, directory) }) {
+            alert(
+                L10n.text("The destination folder is a subfolder of the source folder."),
+                L10n.format(kind == .copy ? "“%@” can’t be copied into itself." : "“%@” can’t be moved into itself.", RemoteTransfers.name(of: source))
+            )
+            return nil
+        }
+        self.kind = kind
+        self.directory = directory
+        itemCount = sources.count
+        self.conflicts = conflicts ?? ConflictResolver(kind: kind, destination: directory)
+        self.uniqueURL = uniqueURL
+        // Looked up once for each folder the items are in, as most share one.
+        let sameFolders = Set(sources.map(RemoteTransfers.parent)).filter { Self.isSame($0, directory) }
+        itemsInFolder = Set(sources.filter { sameFolders.contains(RemoteTransfers.parent(of: $0)) })
+        reserved = Set(itemsInFolder.map { FileOperations.nameKey(RemoteTransfers.name(of: $0)) })
+    }
+
+    /// Moving an item to the folder it is in does nothing.
+    func staysPut(_ source: URL) -> Bool { kind == .move && itemsInFolder.contains(source) }
+
+    /// Where `source` goes, and whether it replaces what is there. Nil when it stays put or the user skips it.
+    /// `isTaken` tells whether the folder has an item with its name.
+    mutating func place(_ source: URL, isTaken: Bool) async throws -> (destination: URL, replacesExisting: Bool)? {
+        guard !staysPut(source) else { return nil }
+        let name = RemoteTransfers.name(of: source)
+        var destination = RemoteTransfers.child(directory, name), replacesExisting = false
+        if itemsInFolder.contains(source) {
+            destination = try await uniqueURL(name, true, reserved)
+        } else if reserved.contains(FileOperations.nameKey(name)) {
+            destination = try await uniqueURL(name, false, reserved)
+        } else if isTaken {
+            switch conflicts.resolve(name: name, remaining: itemCount) {
+            case .replace: replacesExisting = true
+            case .keepBoth: destination = try await uniqueURL(name, false, reserved)
+            case .skip: return nil
+            case .cancel: throw CopyEngine.Cancelled()
+            }
+        }
+        reserved.insert(FileOperations.nameKey(RemoteTransfers.name(of: destination)))
+        return (destination, replacesExisting)
+    }
+
+    /// On this Mac the disk decides: a folder reached through a link is still the same one.
+    private static func isSame(_ folder: URL, _ directory: URL) -> Bool {
+        folder.isFileURL && directory.isFileURL ? FileOperations.isSameDirectory(folder, directory) : folder == directory
     }
 }
 
@@ -301,14 +330,12 @@ final class ConflictResolver {
 
     func resolve(name: String, remaining: Int) -> Choice {
         if let remembered { return remembered }
-        let alert = NSAlert()
-        alert.messageText = L10n.format("The destination already has an item named “%@”", name)
-        alert.informativeText = L10n.format(kind == .copy ? "Copying to %@. " : "Moving to %@. ", BrowserTab.displayName(of: destination))
-            + L10n.text(destination.isRemote ? "Replacing permanently deletes the existing item on the server." : "Replacing moves the existing item to the Trash.")
-        alert.addButton(withTitle: L10n.text("Replace"))
-        alert.addButton(withTitle: L10n.text("Keep Both"))
-        alert.addButton(withTitle: L10n.text("Skip"))
-        alert.addButton(withTitle: L10n.text("Cancel"))
+        let alert = NSAlert(
+            L10n.format("The destination already has an item named “%@”", name),
+            detail: L10n.format(kind == .copy ? "Copying to %@. " : "Moving to %@. ", BrowserTab.displayName(of: destination))
+                + L10n.text(destination.isRemote ? "Replacing permanently deletes the existing item on the server." : "Replacing moves the existing item to the Trash."),
+            buttons: [L10n.text("Replace"), L10n.text("Keep Both"), L10n.text("Skip"), L10n.text("Cancel")]
+        )
         if remaining > 1 {
             alert.showsSuppressionButton = true
             alert.suppressionButton?.title = L10n.text("Do this for all conflicts")

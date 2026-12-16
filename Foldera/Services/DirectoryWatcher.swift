@@ -18,15 +18,10 @@ final class DirectoryWatcher {
     }
 
     isolated deinit {
-        stop()
-    }
-
-    func stop() {
         guard let stream else { return }
         FSEventStreamStop(stream)
         FSEventStreamInvalidate(stream)
         FSEventStreamRelease(stream)
-        self.stream = nil
     }
 
     private func start() {

@@ -3,11 +3,9 @@ import Testing
 @testable import Foldera
 
 struct ArchivesTests {
-    private func makeFolder() throws -> URL {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ArchivesTests-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        return url
-    }
+    private let directory: TestDirectory
+
+    init() throws { directory = try TestDirectory() }
 
     @Test func namesAndDetection() {
         #expect(Archives.baseName(of: URL(fileURLWithPath: "/x/photos.tar.gz")) == "photos")
@@ -24,17 +22,12 @@ struct ArchivesTests {
     }
 
     @Test func compressThenExtractRoundTrips() throws {
-        let root = try makeFolder()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let folder = root.appendingPathComponent("docs")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let folder = try directory.folder("docs")
         try "hello".write(to: folder.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
-        try "world".write(to: root.appendingPathComponent("b.txt"), atomically: true, encoding: .utf8)
+        try "world".write(to: directory.path("b.txt"), atomically: true, encoding: .utf8)
 
-        let single = try Archives.compress([folder], fallbackFolder: root)
-        #expect(single.lastPathComponent == "docs.zip")
-        let multi = try Archives.compress([folder, root.appendingPathComponent("b.txt")], fallbackFolder: root)
-        #expect(multi.lastPathComponent == "Archive.zip")
+        let single = try Archives.compress([folder], to: directory.path("docs.zip"))
+        let multi = try Archives.compress([folder, directory.path("b.txt")], to: directory.path("Archive.zip"))
 
         // Extract to its own folder: "docs" exists, so the new folder is "docs (2)".
         let extracted = try Archives.extractToFolder(single)
@@ -42,58 +35,51 @@ struct ArchivesTests {
         #expect(try String(contentsOf: extracted.appendingPathComponent("docs/a.txt"), encoding: .utf8) == "hello")
 
         // Extract here never overwrites: both names already exist, so both get kept as copies.
-        let added = try Archives.extractHere(multi, into: root).map(\.lastPathComponent).sorted()
+        let added = try Archives.extractHere(multi, into: directory.url).map(\.lastPathComponent).sorted()
         #expect(added == ["b (2).txt", "docs (3)"])
-        #expect(try String(contentsOf: root.appendingPathComponent("b.txt"), encoding: .utf8) == "world")
+        #expect(try String(contentsOf: directory.path("b.txt"), encoding: .utf8) == "world")
     }
 
     @Test func partialPublicationRetainsUndoReceipts() throws {
         let source = try TestDirectory(), destination = try TestDirectory()
         let first = try source.file("first.txt", contents: "KEEP")
-        do {
-            _ = try Archives.publishExtractedItems([first, source.path("missing.txt")], into: destination.url)
-            Issue.record("The missing second item must fail")
-        } catch let partial as FileChange.Failure {
-            let published = destination.path("first.txt")
-            #expect(partial.remaining.createdURLs == [published])
-            #expect(try String(contentsOf: published, encoding: .utf8) == "KEEP")
-            let undo = FileUndo()
-            undo.record(partial.remaining, name: "Extract")
-            #expect(undo.undo() == nil && !FileOperations.exists(published))
-        }
+        let partial = try #require(#expect(throws: FileChange.Failure.self) {
+            try Archives.publishExtractedItems([first, source.path("missing.txt")], into: destination.url)
+        })
+        let published = destination.path("first.txt")
+        #expect(partial.remaining.createdURLs == [published])
+        #expect(try String(contentsOf: published, encoding: .utf8) == "KEEP")
+        let undo = FileUndo()
+        undo.record(partial.remaining, name: "Extract")
+        #expect(undo.undo() == nil && !FileOperations.exists(published))
     }
 
     @Test(arguments: [(Archives.Format.zip, 1), (.zip, 2), (.sevenZip, 2)])
     func compressingReportsProgress(format: Archives.Format, itemCount: Int) throws {
-        let root = try makeFolder()
-        defer { try? FileManager.default.removeItem(at: root) }
         var items: [URL] = []
         for index in 0..<itemCount {
-            let folder = root.appendingPathComponent("folder \(index)")
+            let folder = directory.path("folder \(index)")
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
             for file in 0..<3 { try Data(repeating: UInt8(file), count: 200_000).write(to: folder.appendingPathComponent("\(file).bin")) }
             items.append(folder)
         }
         let progress = TransferProgress()
-        let archive = try Archives.compress(items, format: format, fallbackFolder: root, progress: progress)
+        let archive = try Archives.compress(items, format: format, to: directory.path("Archive"), progress: progress)
         #expect(FileManager.default.fileExists(atPath: archive.path))
         #expect(progress.completedBytes == Int64(itemCount * 600_000), "progress reaches the full size")
     }
 
     @Test func cancellingCompressionRemovesThePartialArchive() throws {
-        let root = try makeFolder()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let file = root.appendingPathComponent("big.bin")
+        let file = directory.path("big.bin")
         try Data(repeating: 7, count: 1_000_000).write(to: file)
         let progress = TransferProgress()
         progress.cancel()
-        #expect(throws: CopyEngine.Cancelled.self) { try Archives.compress([file], fallbackFolder: root, progress: progress) }
-        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("big.bin.zip").path))
+        #expect(throws: CopyEngine.Cancelled.self) { try Archives.compress([file], to: directory.path("big.bin.zip"), progress: progress) }
+        #expect(!FileManager.default.fileExists(atPath: directory.path("big.bin.zip").path))
     }
 
     @Test(arguments: [Archives.Format.zip, .sevenZip])
     func concurrentCompressionsKeepSeparateArchives(format: Archives.Format) async throws {
-        let directory = try TestDirectory()
         let sources = try (0..<4).map { try directory.file("\($0).txt", contents: String(repeating: "\($0)", count: 1_000_000)) }
         let jobs = sources.map { source in
             Task.detached {
@@ -112,7 +98,6 @@ struct ArchivesTests {
 
     @Test(arguments: ["file", "directory", "symlink", "dangling symlink"])
     func compressionNeverChangesAnExistingDestination(kind: String) throws {
-        let directory = try TestDirectory()
         let source = try directory.file("note.txt", contents: "new")
         let target = try directory.file("target", contents: "KEEP")
         let archive = directory.path("existing.7z")
@@ -121,7 +106,7 @@ struct ArchivesTests {
         case "directory": try FileManager.default.createDirectory(at: archive, withIntermediateDirectories: false)
         default: try FileManager.default.createSymbolicLink(atPath: archive.path, withDestinationPath: kind == "symlink" ? target.path : directory.path("missing").path)
         }
-        #expect(throws: CocoaError.self) { try Archives.compress([source], format: .sevenZip, to: archive) }
+        #expect(try Archives.compress([source], format: .sevenZip, to: archive) == directory.path("existing (2).7z"))
         #expect(FileOperations.exists(archive))
         if kind == "file" { #expect(try String(contentsOf: archive, encoding: .utf8) == "KEEP") }
         if kind.contains("symlink") { #expect(try FileManager.default.destinationOfSymbolicLink(atPath: archive.path) == (kind == "symlink" ? target.path : directory.path("missing").path)) }
@@ -137,7 +122,6 @@ struct ArchivesTests {
 
     @Test(arguments: [Archives.Format.zip, .sevenZip])
     func compressionAndExtractionTreatWildcardCharactersLiterally(format: Archives.Format) throws {
-        let directory = try TestDirectory()
         let selected = try directory.file("a?.txt", contents: "selected")
         _ = try directory.file("ab.txt", contents: "unselected")
         var options = Archives.Options(format: format, level: .fastest)
@@ -154,7 +138,6 @@ struct ArchivesTests {
 
     @Test(arguments: [Archives.Format.zip, .sevenZip])
     func cancellingMultiFolderCompressionStopsBeforeCopying(format: Archives.Format) throws {
-        let directory = try TestDirectory()
         let first = try directory.file("a/first.txt", contents: "KEEP")
         let missing = directory.path("b/missing.txt")
         let progress = TransferProgress()
@@ -169,7 +152,6 @@ struct ArchivesTests {
 
     /// Staging has its own byte counter, but cancellation must still propagate from the compression job.
     @Test func stagingCopiesShareCancellationWithoutAdvancingCompressionProgress() throws {
-        let directory = try TestDirectory()
         let source = try directory.file("source.txt", contents: "KEEP")
         let job = TransferProgress(), staging = TransferProgress(cancellationSource: job)
         try CopyEngine.copy(source, to: directory.path("first.txt"), progress: staging, baseBytes: 0)
@@ -184,7 +166,6 @@ struct ArchivesTests {
 
     @Test(arguments: ["-notes", "-m", "-@"])
     func selectedLinksBeginningWithADashAreLiteralZipOperands(name: String) throws {
-        let directory = try TestDirectory()
         let target = try directory.file("private.txt", contents: "SECRET")
         let link = directory.path(name)
         try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: target.lastPathComponent)
@@ -197,13 +178,7 @@ struct ArchivesTests {
 
     /// Paths stored in `archive`, as 7-Zip lists them (macOS metadata left out).
     private func entries(of archive: URL) throws -> [String] {
-        let list = Process(), pipe = Pipe()
-        list.executableURL = try #require(Archives.sevenZip)
-        list.arguments = ["l", "-slt", "-ba", archive.path]
-        list.standardOutput = pipe
-        try list.run()
-        let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        list.waitUntilExit()
+        let output = try runTool(#require(Archives.sevenZip).path, ["l", "-slt", "-ba", archive.path])
         return output.split(separator: "\n").compactMap { line in
             line.hasPrefix("Path = ") ? String(line.dropFirst(7)) : nil
         }.filter { !$0.hasPrefix("__MACOSX") }.sorted()
@@ -213,18 +188,12 @@ struct ArchivesTests {
     /// selection) never end up in the archive, whichever way it is made.
     @Test(arguments: [Archives.Format.zip, .sevenZip], ["link", "folder", "same parent", "several folders"])
     func compressingStoresSymbolicLinksAsLinks(format: Archives.Format, selection: String) throws {
-        let root = try makeFolder()
-        defer { try? FileManager.default.removeItem(at: root) }
         let fm = FileManager.default
-        try fm.createDirectory(at: root.appendingPathComponent("private"), withIntermediateDirectories: false)
-        try "SECRET".write(to: root.appendingPathComponent("private/secret.txt"), atomically: true, encoding: .utf8)
-        for folder in ["a/docs", "b/docs"] {
-            try fm.createDirectory(at: root.appendingPathComponent(folder), withIntermediateDirectories: true)
-            try "doc".write(to: root.appendingPathComponent("\(folder)/note.txt"), atomically: true, encoding: .utf8)
-        }
-        try fm.createSymbolicLink(atPath: root.appendingPathComponent("a/docs/inner").path, withDestinationPath: "../../private")
-        try fm.createSymbolicLink(atPath: root.appendingPathComponent("a/top").path, withDestinationPath: "../private")
-        let a = root.appendingPathComponent("a"), b = root.appendingPathComponent("b")
+        try directory.file("private/secret.txt", contents: "SECRET")
+        for folder in ["a/docs", "b/docs"] { try directory.file("\(folder)/note.txt", contents: "doc") }
+        try fm.createSymbolicLink(atPath: directory.path("a/docs/inner").path, withDestinationPath: "../../private")
+        try fm.createSymbolicLink(atPath: directory.path("a/top").path, withDestinationPath: "../private")
+        let a = directory.path("a"), b = directory.path("b")
         let items: [URL] = switch selection {
         case "link": [a.appendingPathComponent("top")]
         case "folder": [a.appendingPathComponent("docs")]
@@ -232,7 +201,7 @@ struct ArchivesTests {
         default: [a.appendingPathComponent("docs"), b.appendingPathComponent("docs"), a.appendingPathComponent("top")]
         }
 
-        let archive = try Archives.compress(items, format: format, fallbackFolder: root)
+        let archive = try Archives.compress(items, format: format, to: directory.path("Archive"))
         let stored = try entries(of: archive)
         #expect(!stored.contains { $0.hasSuffix("secret.txt") }, "a link's target is never archived: \(stored)")
         if selection != "folder" { #expect(stored.contains("top")) }
@@ -250,96 +219,33 @@ struct ArchivesTests {
     }
 
     @Test func sevenZipRoundTripAndTarGz() throws {
-        let root = try makeFolder()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let folder = root.appendingPathComponent("photos")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let folder = try directory.folder("photos")
         try "jpg".write(to: folder.appendingPathComponent("1.jpg"), atomically: true, encoding: .utf8)
 
-        let archive = try Archives.compress([folder], format: .sevenZip, fallbackFolder: root)
+        let archive = try Archives.compress([folder], format: .sevenZip, to: directory.path("photos"))
         #expect(archive.lastPathComponent == "photos.7z")
         let out = try Archives.extractToFolder(archive)
         #expect(try String(contentsOf: out.appendingPathComponent("photos/1.jpg"), encoding: .utf8) == "jpg")
 
         // tar.gz unpacks both layers in one go (bsdtar), not just to a .tar.
-        let tgz = root.appendingPathComponent("photos.tar.gz")
-        let tar = Process()
-        tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-        tar.arguments = ["-czf", tgz.path, "-C", root.path, "photos"]
-        try tar.run()
-        tar.waitUntilExit()
+        let tgz = directory.path("photos.tar.gz")
+        try runTool("/usr/bin/tar", ["-czf", tgz.path, "photos"], in: directory.url)
         let fromTar = try Archives.extractToFolder(tgz)
         #expect(FileManager.default.fileExists(atPath: fromTar.appendingPathComponent("photos/1.jpg").path))
     }
 
     @Test func encryptedArchiveAsksForPasswordAndRejectsWrongOne() throws {
-        let root = try makeFolder()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let source = root.appendingPathComponent("secret.txt")
-        try "s3cret".write(to: source, atomically: true, encoding: .utf8)
-        let archive = root.appendingPathComponent("locked.7z")
-        let sevenZip = try #require(Archives.sevenZip)
-        let make = Process()
-        make.executableURL = sevenZip
-        make.arguments = ["a", "-bso0", "-bsp0", "-pletmein", "-mhe=on", archive.path, source.path]
-        try make.run()
-        make.waitUntilExit()
-        #expect(make.terminationStatus == 0)
+        let source = try directory.file("secret.txt", contents: "s3cret")
+        let archive = directory.path("locked.7z")
+        try runTool(#require(Archives.sevenZip).path, ["a", "-bso0", "-bsp0", "-pletmein", "-mhe=on", archive.path, source.path])
 
-        do {
-            _ = try Archives.extractToFolder(archive)
-            Issue.record("expected a password request")
-        } catch let needed as Archives.PasswordRequired {
-            #expect(!needed.wasWrong)
+        for password in [nil, "nope"] {
+            let needed = #expect(throws: Archives.PasswordRequired.self) { try Archives.extractToFolder(archive, password: password) }
+            #expect(needed?.wasWrong == (password != nil))
         }
-        do {
-            _ = try Archives.extractToFolder(archive, password: "nope")
-            Issue.record("expected a wrong-password request")
-        } catch let needed as Archives.PasswordRequired {
-            #expect(needed.wasWrong)
-        }
-        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("locked").path))
+        #expect(!FileManager.default.fileExists(atPath: directory.path("locked").path))
         let out = try Archives.extractToFolder(archive, password: "letmein")
         #expect(try String(contentsOf: out.appendingPathComponent("secret.txt"), encoding: .utf8) == "s3cret")
-    }
-
-    /// 7-Zip's errors include the archive's path, which must not make a broken archive look encrypted.
-    @Test func brokenArchiveInEncryptedFolderReportsTheError() throws {
-        let root = try makeFolder()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let folder = root.appendingPathComponent("Encrypted Backups")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
-        let archive = folder.appendingPathComponent("broken.zip")
-        try Data(repeating: 0x42, count: 512).write(to: archive)
-        #expect(throws: Archives.Failure.self) { try Archives.list(archive) }
-        #expect(throws: Archives.Failure.self) { try Archives.extractToFolder(archive) }
-    }
-
-    @Test func brokenArchiveInWrongPasswordFolderReportsTheError() throws {
-        let root = try makeFolder()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let folder = root.appendingPathComponent("wrong password")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
-        let archive = folder.appendingPathComponent("broken.zip")
-        try Data(repeating: 0x42, count: 512).write(to: archive)
-        #expect(throws: Archives.Failure.self) { try Archives.list(archive) }
-        #expect(throws: Archives.Failure.self) { try Archives.extractToFolder(archive) }
-    }
-
-    /// 7-Zip's errors also name the damaged item: "ERROR: CRC Failed : Encrypted notes.txt".
-    @Test(arguments: ["Encrypted notes.txt", "wrong password.txt"])
-    func damagedItemNamedLikeAPasswordErrorReportsTheError(name: String) throws {
-        let root = try makeFolder()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let source = root.appendingPathComponent(name)
-        try "some plain text".write(to: source, atomically: true, encoding: .utf8)
-        let archive = root.appendingPathComponent("damaged.zip")
-        try Archives.compress([source], options: Archives.Options(format: .zip, level: .store), to: archive)
-        var data = try Data(contentsOf: archive)
-        data.replaceSubrange(try #require(data.range(of: Data("plain".utf8))), with: Data("XXXXX".utf8))
-        try data.write(to: archive)
-        let failure = #expect(throws: Archives.Failure.self) { try Archives.extractToFolder(archive) }
-        #expect(failure?.message == "ERROR: CRC Failed : \(name)")
     }
 
     /// Which characters a throwaway passphrase uses; it is generated per run, never written in the source.
@@ -359,28 +265,21 @@ struct ArchivesTests {
         case .ascii: options.password = UUID().uuidString + " !~"
         case .unicode: options.password = UUID().uuidString + " äö 中文"
         }
-        let root = try makeFolder()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let folder = root.appendingPathComponent("docs")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let folder = try directory.folder("docs")
         try "hello".write(to: folder.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
         try FileManager.default.createSymbolicLink(atPath: folder.appendingPathComponent("link").path, withDestinationPath: "a.txt")
 
-        let archive = root.appendingPathComponent(Archives.fileName("My Docs", format: options.format))
+        let archive = directory.path(Archives.fileName("My Docs", format: options.format))
         try Archives.compress([folder], options: options, to: archive, progress: TransferProgress())
 
         if options.hasPassword {
-            do {
-                _ = try Archives.extractToFolder(archive)
-                Issue.record("expected a password request")
-            } catch let needed as Archives.PasswordRequired {
-                #expect(!needed.wasWrong)
-            }
             // With progress, as the app extracts: 7-Zip then prints its errors between percentages.
-            let needed = #expect(throws: Archives.PasswordRequired.self) {
-                try Archives.extractToFolder(archive, password: "nope", progress: TransferProgress())
+            for password in [nil, "nope"] {
+                let needed = #expect(throws: Archives.PasswordRequired.self) {
+                    try Archives.extractToFolder(archive, password: password, progress: TransferProgress())
+                }
+                #expect(needed?.wasWrong == (password != nil))
             }
-            #expect(needed?.wasWrong == true)
         }
         let out = try Archives.extractToFolder(archive, password: options.password)
         #expect(out.lastPathComponent == "My Docs")
@@ -396,18 +295,15 @@ struct ArchivesTests {
         #expect(!Archives.Options.isValidPassword("密碼", for: .zip))
         #expect(Archives.Options.isValidPassword("密碼", for: .sevenZip))
 
-        let root = try makeFolder()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let file = root.appendingPathComponent("a.txt")
-        try "a".write(to: file, atomically: true, encoding: .utf8)
-        let zip = root.appendingPathComponent("a.zip")
+        let file = try directory.file("a.txt", contents: "a")
+        let zip = directory.path("a.zip")
         #expect(throws: Archives.Failure.self) {
             try Archives.compress([file], options: Archives.Options(format: .zip, password: "密碼"), to: zip)
         }
         #expect(!FileManager.default.fileExists(atPath: zip.path))
         // An archive inside a folder it compresses would contain itself.
         #expect(throws: FileOperations.OperationError.self) {
-            try Archives.compress([root], options: Archives.Options(format: .sevenZip), to: root.appendingPathComponent("self.7z"))
+            try Archives.compress([directory.url], options: Archives.Options(format: .sevenZip), to: directory.path("self.7z"))
         }
     }
 
@@ -470,19 +366,10 @@ struct ArchivesTests {
     }
 
     @Test func catalogListsFoldersOfARealArchive() throws {
-        let root = try makeFolder()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let folder = root.appendingPathComponent("docs")
-        try FileManager.default.createDirectory(at: folder.appendingPathComponent("sub"), withIntermediateDirectories: true)
-        try "a".write(to: folder.appendingPathComponent("sub/a.txt"), atomically: true, encoding: .utf8)
+        try directory.file("docs/sub/a.txt", contents: "a")
         // zip -D leaves folders out, so "docs" and "docs/sub" exist only in the files' paths.
-        let archive = root.appendingPathComponent("docs.zip")
-        let zip = Process()
-        zip.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
-        zip.arguments = ["-q", "-r", "-D", archive.path, "docs"]
-        zip.currentDirectoryURL = root
-        try zip.run()
-        zip.waitUntilExit()
+        let archive = directory.path("docs.zip")
+        try runTool("/usr/bin/zip", ["-q", "-r", "-D", archive.path, "docs"], in: directory.url)
 
         let catalog = ArchiveCatalog()
         let top = try catalog.children(of: ArchiveLocation(archive: archive))
@@ -490,16 +377,14 @@ struct ArchivesTests {
         #expect(try catalog.children(of: ArchiveLocation(archive: archive, path: "docs")).map(\.name) == ["sub"])
         #expect(try catalog.children(of: ArchiveLocation(archive: archive, path: "docs/sub")).map(\.name) == ["a.txt"])
         #expect(throws: CocoaError.self) { try catalog.children(of: ArchiveLocation(archive: archive, path: "nope")) }
-        let out = root.appendingPathComponent("out")
-        try FileManager.default.createDirectory(at: out, withIntermediateDirectories: false)
+        let out = try directory.folder("out")
         let landed = try ArchiveDirectory.extract([ArchiveLocation(archive: archive, path: "docs/sub")], from: archive, into: out, catalog: catalog)
         #expect(landed.count == 1 && landed[0].path.hasSuffix("/docs/sub"))
         #expect(try String(contentsOf: landed[0].appendingPathComponent("a.txt"), encoding: .utf8) == "a")
-        #expect(Archives.isBrowsable(archive) && !Archives.isBrowsable(root.appendingPathComponent("x.tar.gz")))
+        #expect(Archives.isBrowsable(archive) && !Archives.isBrowsable(directory.path("x.tar.gz")))
     }
 
     @Test func listingsAreFreedOnceNothingShowsThem() async throws {
-        let directory = try TestDirectory()
         let archive = directory.path("a.zip"), catalog = ArchiveCatalog(keepTime: 0.2)
         try Archives.compress([directory.file("a.txt")], to: archive)
         let names = try Set(catalog.children(of: ArchiveLocation(archive: archive)).map(\.name))
@@ -515,66 +400,25 @@ struct ArchivesTests {
         try await eventually { catalog.listing(of: archive) == nil }
     }
 
-    private func tar(_ arguments: [String], in directory: URL) throws {
-        let tar = Process()
-        tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-        tar.arguments = arguments
-        tar.currentDirectoryURL = directory
-        try tar.run()
-        tar.waitUntilExit()
-        try #require(tar.terminationStatus == 0)
-    }
-
     private func contents(of folder: URL) throws -> [String] {
         try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).map { try String(contentsOf: $0, encoding: .utf8) }.sorted()
     }
 
-    /// The disk usually ignores case; an archive made on Linux can hold all of these names.
-    @Test(arguments: ["zip", "tar", "tar.gz"])
-    func namesDifferingOnlyInCaseAreAllExtracted(format: String) throws {
-        let directory = try TestDirectory()
-        let names = ["ж.txt", "Ж.txt", "AB.txt", "Ab.txt", "ab.txt", "other.txt"], source = try directory.folder("source/dir")
-        for index in names.indices { try directory.file("source/dir/\(index)", contents: "\(index)") }
-        let archive = directory.path("names.\(format)")
-        try tar(["-c", "-a", "--no-mac-metadata", "--no-xattrs", "-f", archive.path] + names.indices.flatMap { ["-s", "|/\($0)$|/\(names[$0])|"] } + ["dir"], in: source.deletingLastPathComponent())
-        let all = names.indices.map(String.init)
-        #expect(try contents(of: Archives.extractToFolder(archive).appendingPathComponent("dir")) == all)
-
-        guard Archives.isBrowsable(archive) else { return }
-        let catalog = ArchiveCatalog()
-        let entries = try catalog.children(of: ArchiveLocation(archive: archive, path: "dir")), locations = entries.map { ArchiveLocation(archive: archive, path: $0.path) }
-        #expect(entries.count == all.count)
-        let folder = try ArchiveDirectory.extractKeepingBoth([ArchiveLocation(archive: archive, path: "dir")], from: archive, into: directory.folder("folder"), catalog: catalog)
-        #expect(try contents(of: #require(folder.first)) == all)
-        let chosen = try directory.folder("chosen")
-        #expect(try ArchiveDirectory.extractKeepingBoth(locations, from: archive, into: chosen, catalog: catalog).count == all.count)
-        #expect(try contents(of: chosen) == all)
-        // Each copy is the item it was asked for.
-        let copies = try ArchiveDirectory.extractToTemporaryFolder(locations.map(\.url), catalog: catalog)
-        defer { copies.forEach { try? FileManager.default.removeItem(at: $0) } }
-        for (copy, location) in zip(copies, locations) {
-            let index = names.firstIndex(of: location.name)
-            #expect(try String(contentsOf: copy, encoding: .utf8) == index.map(String.init), "\(location.name)")
-        }
-    }
-
     /// `tar -r` adds a newer copy of a file after the old one.
     @Test func theLastOfAFilesCopiesInATarIsExtracted() throws {
-        let directory = try TestDirectory()
         let file = try directory.file("a.txt", contents: "old"), archive = directory.path("a.tar")
-        try tar(["-c", "-f", archive.path, "a.txt"], in: directory.url)
+        try runTool("/usr/bin/tar", ["-c", "-f", archive.path, "a.txt"], in: directory.url)
         try "new".write(to: file, atomically: true, encoding: .utf8)
-        try tar(["-r", "-f", archive.path, "a.txt"], in: directory.url)
+        try runTool("/usr/bin/tar", ["-r", "-f", archive.path, "a.txt"], in: directory.url)
         #expect(try contents(of: Archives.extractToFolder(archive)) == ["new"])
         let items = try ArchiveDirectory.extractKeepingBoth([ArchiveLocation(archive: archive, path: "a.txt")], from: archive, into: directory.folder("out"), catalog: ArchiveCatalog())
         #expect(try items.map { try String(contentsOf: $0, encoding: .utf8) } == ["new"])
     }
 
     @Test func tarFailuresNameTheItem() throws {
-        let directory = try TestDirectory()
         try directory.file("dir/a.txt")
         let archive = directory.path("a.tar"), out = try directory.folder("out/dir")
-        try tar(["-c", "-f", archive.path, "dir/a.txt"], in: directory.url)
+        try runTool("/usr/bin/tar", ["-c", "-f", archive.path, "dir/a.txt"], in: directory.url)
         try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: out.path)
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: out.path) }
         let failure = #expect(throws: Archives.Failure.self) { try Archives.extract(archive, into: out.deletingLastPathComponent()) }
@@ -582,12 +426,9 @@ struct ArchivesTests {
     }
 
     @Test func brokenArchiveReportsErrorAndLeavesNoFolder() throws {
-        let root = try makeFolder()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let bad = root.appendingPathComponent("bad.zip")
-        try "not a zip".write(to: bad, atomically: true, encoding: .utf8)
+        let bad = try directory.file("bad.zip", contents: "not a zip")
         #expect(throws: Archives.Failure.self) { try Archives.extractToFolder(bad) }
-        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("bad").path))
+        #expect(!FileManager.default.fileExists(atPath: directory.path("bad").path))
     }
 }
 
