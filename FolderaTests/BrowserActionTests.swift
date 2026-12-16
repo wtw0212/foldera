@@ -18,14 +18,6 @@ struct BrowserActionTests {
         #expect(tab.selection == [b])
         tab.selectNone()
         #expect(!tab.hasSelection)
-        tab.setSort(.size)
-        #expect(tab.sort == SortOrder(field: .size, ascending: false))
-        tab.setSort(.size)
-        #expect(tab.sort.ascending)
-        tab.setSort(.name)
-        #expect(tab.sort == SortOrder(field: .name))
-        tab.setSort(.dateModified)
-        #expect(!tab.sort.ascending)
     }
 
     @Test func renameRequestsSwitchBetweenInlineAndBulkRename() async throws {

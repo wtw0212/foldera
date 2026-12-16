@@ -35,12 +35,7 @@ struct BrowserArchiveTests {
         let directory = try TestDirectory()
         _ = try directory.file("note.txt", contents: "archive payload")
         let archive = directory.path("note.tar.gz")
-        let tar = Process()
-        tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-        tar.arguments = ["-czf", archive.path, "-C", directory.url.path, "note.txt"]
-        try tar.run()
-        tar.waitUntilExit()
-        try #require(tar.terminationStatus == 0)
+        try runTool("/usr/bin/tar", ["-czf", archive.path, "note.txt"], in: directory.url)
         let tab = BrowserTab(url: directory.url)
         try await eventually { !tab.isLoading }
         tab.selection = [archive]
@@ -76,7 +71,7 @@ struct BrowserArchiveTests {
         try "first".write(to: folder.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
         try FileManager.default.createDirectory(at: folder.appendingPathComponent("Deep"), withIntermediateDirectories: false)
         try "second".write(to: folder.appendingPathComponent("Deep/b*?.txt"), atomically: true, encoding: .utf8)
-        let archive = try Archives.compress([folder], format: .sevenZip, fallbackFolder: directory.url)
+        let archive = try Archives.compress([folder], format: .sevenZip, to: directory.path("Notes.7z"))
         let tab = BrowserTab(url: directory.url)
         try await eventually { !tab.isLoading }
         tab.selection = [archive]
@@ -173,7 +168,7 @@ struct BrowserArchiveTests {
         let directory = try TestDirectory()
         let original = try directory.file("note.txt", contents: "archive payload")
         let target = try directory.folder("chosen")
-        let archive = try Archives.compress([original], fallbackFolder: directory.url)
+        let archive = try Archives.compress([original], to: directory.path("note.txt.zip"))
         let tab = BrowserTab(url: directory.url)
         try await eventually { !tab.isLoading }
         tab.selection = [archive]
@@ -246,7 +241,7 @@ struct BrowserArchiveTests {
         let png = NSBitmapImageRep(data: try #require(image.tiffRepresentation))?.representation(using: .png, properties: [:])
         try #require(png).write(to: folder.appendingPathComponent("photo.png"))
         try Data(repeating: 7, count: 1_000_000).write(to: folder.appendingPathComponent("big.bin"))
-        let archive = try Archives.compress([folder], format: .sevenZip, fallbackFolder: directory.url)
+        let archive = try Archives.compress([folder], format: .sevenZip, to: directory.path("Notes.7z"))
         try FileManager.default.removeItem(at: folder)
         return archive
     }
@@ -280,11 +275,8 @@ struct BrowserArchiveTests {
     @Test func foldersImpliedByDotPrefixedPathsCanBeExtracted() throws {
         let directory = try TestDirectory()
         try directory.file("src/dir/sub/a.txt", contents: "a")
-        let archive = directory.path("dots.tar"), tar = Process()
-        tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-        tar.arguments = ["-c", "-f", archive.path, "-C", directory.path("src").path, "./dir/sub/a.txt"]
-        try tar.run()
-        tar.waitUntilExit()
+        let archive = directory.path("dots.tar")
+        try runTool("/usr/bin/tar", ["-c", "-f", archive.path, "./dir/sub/a.txt"], in: directory.path("src"))
         let catalog = ArchiveCatalog(), location = ArchiveLocation(archive: archive, path: "dir")
         #expect(try catalog.children(of: location).map(\.path) == ["dir/sub"])
         let created = try ArchiveDirectory.extractKeepingBoth([location], from: archive, into: directory.folder("out"), catalog: catalog)

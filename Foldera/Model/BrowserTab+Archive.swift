@@ -12,12 +12,21 @@ enum ArchiveExtraction {
     /// Runs `body` as a tracked transfer. Nil when the password prompt or Cancel stopped it.
     static func run<T: Sendable>(_ archive: URL, itemCount: Int, source: URL, into destination: URL, totalBytes: Int64,
                                  action: String, _ body: @escaping @Sendable (TransferProgress) throws -> T) async throws -> T? {
-        while true {
-            let transfer = FileTransfer(kind: .extract, itemCount: itemCount, source: source, destination: destination)
-            do {
+        do {
+            return try await askingPassword(for: archive, action: action) {
+                let transfer = FileTransfer(kind: .extract, itemCount: itemCount, source: source, destination: destination)
                 return try await FileTransfers.shared.track(transfer, totalBytes: totalBytes, body)
-            } catch is CopyEngine.Cancelled {
-                return nil
+            }
+        } catch is CopyEngine.Cancelled {
+            return nil
+        }
+    }
+
+    /// Runs `body`, again with a new password whenever it reports that one is needed. Nil when the prompt is cancelled.
+    static func askingPassword<T>(for archive: URL, action: String, _ body: () async throws -> T) async throws -> T? {
+        while true {
+            do {
+                return try await body()
             } catch let needed as Archives.PasswordRequired {
                 guard let password = BrowserTab.askPassword(for: archive, wasWrong: needed.wasWrong, action: action) else { return nil }
                 ArchiveCatalog.shared.setPassword(password, for: archive)
@@ -63,9 +72,10 @@ extension BrowserTab {
         let root = ArchiveLocation(archive: archive)
         Task {
             do {
-                guard try await withArchivePassword(archive, action: L10n.text("Open"), {
-                    _ = try ArchiveCatalog.shared.children(of: root)
-                }) != nil else { return }
+                let listed = try await ArchiveExtraction.askingPassword(for: archive, action: L10n.text("Open")) {
+                    try await Task.detached(priority: .userInitiated) { try ArchiveCatalog.shared.children(of: root) }.value
+                }
+                guard listed != nil else { return }
                 if let opener = ArchiveWindows.opener {
                     opener(root.url)
                 } else {
@@ -114,23 +124,11 @@ extension BrowserTab {
         guard let location = url.archiveLocation else { return }
         let chosen = selectedItems.compactMap(\.url.archiveLocation)
         guard !chosen.isEmpty else { return extractChoosingDestination([location.archive]) }
-        let panel = NSOpenPanel()
-        panel.title = L10n.text("Extract")
-        panel.message = chosen.count == 1
+        let message = chosen.count == 1
             ? L10n.format("Choose where to extract “%@”.", chosen[0].name)
             : L10n.format("Choose where to extract %lld items.", chosen.count)
-        panel.prompt = L10n.text("Extract")
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.canCreateDirectories = true
-        panel.allowsMultipleSelection = false
-        panel.directoryURL = location.archive.deletingLastPathComponent()
-        let opens = Self.openWhenDoneCheckbox()
-        panel.accessoryView = Self.checkboxStack([opens])
-        panel.isAccessoryViewDisclosed = true
-        guard panel.runModal() == .OK, let folder = panel.url else { return }
-        Self.opensExtractedFolder = opens.state == .on
-        extract(chosen, from: location.archive, into: folder, opens: opens.state == .on)
+        guard let folder = Self.chooseExtractionFolder(message: message, startingIn: location.archive.deletingLastPathComponent()) else { return }
+        extract(chosen, from: location.archive, into: folder, opens: Self.opensExtractedFolder)
     }
 
     /// Extracts items from an archive into `folder`, keeping both when names clash; `opens` then shows them there.
@@ -138,47 +136,10 @@ extension BrowserTab {
         Task {
             do {
                 let created = try await ArchiveExtraction.items(locations, from: archive, into: folder) ?? []
-                finishArchiveJob(name: "Extract", created: created, error: nil)
+                finishArchiveJob(name: "Extract", created: created)
                 if opens { revealExtracted(created, insideNewFolder: false) }
             } catch {
-                finishArchiveJob(name: "Extract", created: (error as? FileChange.Failure)?.remaining.createdURLs ?? [], error: error)
-            }
-        }
-    }
-
-    /// A summary alert: items inside an archive have no Get Info window.
-    func archiveShowProperties() {
-        guard let location = url.archiveLocation else { return }
-        let targets = selectedItems
-        let alert = NSAlert()
-        if targets.count == 1, let item = targets.first {
-            alert.messageText = item.name
-            var lines = [L10n.format("Location: %@", location.displayPath), L10n.format("Type: %@", item.localizedKind)]
-            if let size = item.size { lines.append(L10n.format("Size: %@", ByteCountFormatter.string(fromByteCount: size, countStyle: .file))) }
-            if let date = item.dateModified {
-                lines.append(L10n.format("Modified: %@", date.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened).locale(L10n.locale))))
-            }
-            alert.informativeText = lines.joined(separator: "\n")
-        } else if targets.isEmpty {
-            alert.messageText = title
-            alert.informativeText = L10n.format("Location: %@", location.displayPath)
-        } else {
-            alert.messageText = L10n.format("items.selected", targets.count)
-            let bytes = targets.compactMap(\.size).reduce(0, +)
-            alert.informativeText = L10n.format("Size: %@", ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
-        }
-        alert.runModal()
-    }
-
-    /// Runs `body` off the main thread, asking for the archive's password whenever it reports one is needed.
-    /// Nil when the prompt is cancelled.
-    func withArchivePassword<T: Sendable>(_ archive: URL, action: String, _ body: @escaping @Sendable () throws -> T) async throws -> T? {
-        while true {
-            do {
-                return try await Task.detached(priority: .userInitiated, operation: body).value
-            } catch let needed as Archives.PasswordRequired {
-                guard let password = Self.askPassword(for: archive, wasWrong: needed.wasWrong, action: action) else { return nil }
-                ArchiveCatalog.shared.setPassword(password, for: archive)
+                finishArchiveJob(name: "Extract", error: error)
             }
         }
     }

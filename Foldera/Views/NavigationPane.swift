@@ -349,7 +349,7 @@ private struct PinDropDelegate: DropDelegate {
     var into: URL? = nil
     @Binding var zone: PinDropZone?
 
-    private var urls: [URL] { FileDrop.fileURLs(from: NSPasteboard(name: .drag)) }
+    private var urls: [URL] { ItemPasteboard.urls(from: NSPasteboard(name: .drag)) }
 
     func validateDrop(info: DropInfo) -> Bool { !urls.isEmpty }
 

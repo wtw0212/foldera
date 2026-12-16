@@ -231,9 +231,39 @@ final class FileGridItem: NSCollectionViewItem {
 // MARK: - Collection view
 
 /// Icon-view counterpart of `FileTableView`: Explorer keys, context menus, double-click to open.
-final class FileCollectionView: NSCollectionView {
+final class FileCollectionView: NSCollectionView, FileItemsView {
     weak var commands: FileViewCommands?
+    var onFocus: (() -> Void)?
     var onDoubleClick: ((IndexPath) -> Void)?
+
+    var selectedRows: [Int] { selectionIndexPaths.map(\.item) }
+
+    func reload(mode: ViewMode, selecting rows: IndexSet) {
+        let layout = collectionViewLayout as? FileGridLayout
+        let modeChanged = layout?.mode != mode
+        layout?.mode = mode
+        reloadData()
+        selectionIndexPaths = Self.indexPaths(rows) // reloading drops the selection
+        if modeChanged { scroll(.zero) }
+    }
+
+    func show(_ rows: IndexSet) {
+        let paths = Self.indexPaths(rows)
+        // Changing the selection mid-click makes the collection view's mouse session undo the click.
+        guard selectionIndexPaths != paths, NSEvent.pressedMouseButtons == 0 else { return }
+        selectionIndexPaths = paths
+        if let first = paths.min() { scrollToItems(at: [first], scrollPosition: [.nearestHorizontalEdge, .nearestVerticalEdge]) }
+    }
+
+    func nameEditor(row: Int) -> (label: NSTextField, setEditing: (Bool) -> Void)? {
+        let indexPath = IndexPath(item: row, section: 0)
+        scrollToItems(at: [indexPath], scrollPosition: [.nearestHorizontalEdge, .nearestVerticalEdge])
+        layoutSubtreeIfNeeded()
+        guard let cell = (item(at: indexPath) as? FileGridItem)?.cell else { return nil }
+        return (cell.nameLabel, cell.setEditing)
+    }
+
+    private static func indexPaths(_ rows: IndexSet) -> Set<IndexPath> { Set(rows.map { IndexPath(item: $0, section: 0) }) }
 
     override var acceptsFirstResponder: Bool { true }
 
@@ -372,9 +402,6 @@ final class FileCollectionView: NSCollectionView {
         super.reloadData()
         DispatchQueue.main.async { [weak self] in self?.refreshHover() }
     }
-
-    /// Called when the grid takes keyboard focus (used to track the active pane).
-    var onFocus: (() -> Void)?
 
     override func becomeFirstResponder() -> Bool {
         visibleItems().forEach { $0.view.needsDisplay = true }

@@ -21,7 +21,7 @@ extension BrowserTab {
 
     func remoteRename(_ url: URL, to newName: String) {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed != ".", trimmed != "..", !trimmed.contains("/"), !trimmed.contains("\0") else {
+        guard trimmed.isItemName else {
             Self.present(FileOperations.OperationError.invalidName(newName))
             return
         }
@@ -39,10 +39,11 @@ extension BrowserTab {
 
     func remoteDeleteSelection() {
         let items = selectedItems
-        guard !items.isEmpty, Self.confirmRemoteDelete(items.map(\.name)) else { return }
-        let paths = Set(items.map(\.url.remotePath))
+        guard let endpoint = url.remoteEndpoint, !items.isEmpty, Self.confirmRemoteDelete(items.map(\.name)) else { return }
+        // Compared as URLs: as text, two items that only spell "é" differently would be equal.
+        let urls = Set(items.map(\.url))
         runRemote { system, directory in
-            try await system.removeRecursively(system.list(directory).filter { paths.contains($0.path) })
+            try await system.removeRecursively(system.list(directory).filter { urls.contains(endpoint.url(path: $0.path)) })
             return ""
         } then: { _, _ in
             self.selection = []
@@ -74,34 +75,6 @@ extension BrowserTab {
         let remote = "cd \(AddressCommand.shellQuoted(path)) && exec \"$SHELL\" -l"
         command += ["--", AddressCommand.shellQuoted("\(endpoint.username)@\(endpoint.host)"), AddressCommand.shellQuoted(remote)]
         return command.joined(separator: " ")
-    }
-
-    /// A summary alert: SFTP has no Get Info window to hand off to.
-    func remoteShowProperties() {
-        let targets = hasSelection ? selectedItems : []
-        let alert = NSAlert()
-        if targets.count == 1, let item = targets.first {
-            alert.messageText = item.name
-            alert.informativeText = Self.remoteDetails(item, location: url)
-        } else if targets.isEmpty {
-            alert.messageText = title
-            alert.informativeText = L10n.format("Location: %@", url.remoteEndpoint.map { "\($0.displayName):\(url.remotePath)" } ?? url.absoluteString)
-        } else {
-            alert.messageText = L10n.format("items.selected", targets.count)
-            let bytes = targets.compactMap(\.size).reduce(0, +)
-            alert.informativeText = L10n.format("Size: %@", ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
-        }
-        alert.runModal()
-    }
-
-    static func remoteDetails(_ item: FileItem, location: URL) -> String {
-        var lines = [L10n.format("Location: %@", location.remoteEndpoint.map { "\($0.displayName):\(location.remotePath)" } ?? "")]
-        lines.append(L10n.format("Type: %@", item.localizedKind))
-        if let size = item.size { lines.append(L10n.format("Size: %@", ByteCountFormatter.string(fromByteCount: size, countStyle: .file))) }
-        if let date = item.dateModified {
-            lines.append(L10n.format("Modified: %@", date.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened).locale(L10n.locale))))
-        }
-        return lines.joined(separator: "\n")
     }
 
     // MARK: Helpers

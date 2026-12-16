@@ -21,6 +21,22 @@ struct FileModelTests {
         #expect(url.normalizedFileURL == URL(fileURLWithPath: url.standardizedFileURL.path, isDirectory: false))
     }
 
+    /// Delete and Move normalize what they get, and must reach the link itself, not what it points to.
+    @Test(arguments: ["link", "./link", "../folder/link", "sub/../link", "elsewhere/../folder/link"])
+    func normalizingNeverFollowsALinkAtTheEnd(path: String) throws {
+        let directory = try TestDirectory()
+        let target = try directory.folder("target"), link = directory.path("folder/link")
+        try directory.folder("folder/sub")
+        for name in ["link", "elsewhere"] {
+            try FileManager.default.createSymbolicLink(at: directory.path("folder/" + name), withDestinationURL: target)
+        }
+        for prefix in ["", "/private"] {
+            let spelled = URL(fileURLWithPath: prefix + directory.url.path + "/folder/" + path)
+            #expect(spelled.normalizedFileURL == link, "\(spelled.path)")
+            #expect(spelled.normalizedFileURL.normalizedFileURL == link)
+        }
+    }
+
     @Test func metadataSeparatesFoldersPackagesDotfilesAndRegularFiles() throws {
         let directory = try TestDirectory()
         let folder = FileItem(url: try directory.folder("notes.txt"))
@@ -101,15 +117,18 @@ struct DirectoryLoadingPerformanceTests {
         #expect(try #require(loaded.first { $0.name == "Plain" }).kind == "Folder")
     }
 
-    @Test func foldersReadInSeveralBatchesLoadEveryItemOnce() async throws {
+    /// On both sides of where reading splits into threads and into batches, and where the last batch is full.
+    @Test(arguments: [0, 1, DirectoryLoader.parallelThreshold, DirectoryLoader.parallelThreshold + 1, DirectoryLoader.batchSize - 1,
+                      DirectoryLoader.batchSize, DirectoryLoader.batchSize + 1, 2 * DirectoryLoader.batchSize, 2 * DirectoryLoader.batchSize + 1])
+    func foldersOfAnySizeLoadEveryItemOnce(count: Int) async throws {
         let directory = try TestDirectory()
-        var names = Set((0..<DirectoryLoader.batchSize * 2).map { "item\($0).txt" })
+        let names = (0..<count).map { "item\($0).txt" }
         for name in names { try directory.file(name) }
-        #expect(try await DirectoryLoader.load(directory.url).map(\.name).sorted() == names.sorted(), "ends with a full batch")
-        names.insert("one more.txt")
-        try directory.file("one more.txt")
-        try directory.file("folder/not listed.txt")
-        #expect(try await DirectoryLoader.load(directory.url).map(\.name).sorted() == (names.union(["folder"])).sorted())
+        #expect(try await DirectoryLoader.load(directory.url).map(\.name).sorted() == names.sorted())
+        guard count > 0 else { return }
+        try FileManager.default.removeItem(at: directory.path("item0.txt"))
+        try directory.file("item0.txt/not listed.txt")
+        #expect(try await DirectoryLoader.load(directory.url).map(\.name).sorted() == names.sorted(), "only its own items")
     }
 
     @Test func thumbnailCacheCostsAreDecodedBytes() {

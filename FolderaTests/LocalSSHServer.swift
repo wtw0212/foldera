@@ -17,7 +17,7 @@ nonisolated final class LocalSSHServer: Sendable {
         directory = try TestDirectory()
         let root = directory.url
         for (name, type) in [("host", hostKeyType), ("client", "ed25519")] {
-            try Self.run("/usr/bin/ssh-keygen", ["-q", "-t", type, "-N", "", "-C", "foldera-tests", "-f", root.appendingPathComponent(name).path])
+            try runTool("/usr/bin/ssh-keygen", ["-q", "-t", type, "-N", "", "-C", "foldera-tests", "-f", root.appendingPathComponent(name).path])
         }
         clientKey = root.appendingPathComponent("client")
         hostPublicKey = try String(contentsOf: root.appendingPathComponent("host.pub"), encoding: .utf8)
@@ -59,7 +59,7 @@ nonisolated final class LocalSSHServer: Sendable {
     /// Generates another client key with `ssh-keygen` options (type, format, passphrase) and lets it log in.
     func authorizeKey(_ name: String, _ options: [String]) throws -> URL {
         let key = directory.path(name)
-        try Self.run("/usr/bin/ssh-keygen", ["-q", "-C", "foldera-tests", "-f", key.path] + options)
+        try runTool("/usr/bin/ssh-keygen", ["-q", "-C", "foldera-tests", "-f", key.path] + options)
         let authorized = try FileHandle(forWritingTo: directory.path("authorized_keys"))
         defer { try? authorized.close() }
         try authorized.seekToEnd()
@@ -69,15 +69,6 @@ nonisolated final class LocalSSHServer: Sendable {
 
     func connect() async throws -> SFTPFileSystem {
         try await SFTPFileSystem.connect(to: endpoint, credentials: credentials, hostKey: .acceptAnything())
-    }
-
-    private static func run(_ tool: String, _ arguments: [String]) throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: tool)
-        process.arguments = arguments
-        try process.run()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else { throw CocoaError(.executableLoad) }
     }
 
     private static func freePort() throws -> Int {

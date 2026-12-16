@@ -151,10 +151,20 @@ nonisolated enum Archives {
         do {
             // The password goes in on stdin, so it never shows up in the process list. Without one,
             // 7-Zip reads an empty line and reports a wrong password for encrypted archives.
-            // -spd: entry names are matched literally, so "*" or "?" in a name isn't a wildcard.
             // -aot: keep both of two names this disk can't tell apart ("a.txt" and "A.txt"), or the last would replace the first.
-            let selection = entries.isEmpty ? ["-xr!__MACOSX"] : ["-spd"]
-            try run(sevenZip, ["x", "-y", "-aot", "-spod", "-bso0", meter == nil ? "-bsp0" : "-bsp1"] + selection + ["-o" + directory.path, "--", archive.path] + entries,
+            var selection = ["-xr!__MACOSX"]
+            // Names go in a file, as Process respells "é" in arguments and 7-Zip then finds no such item. Quotes keep spaces at
+            // the ends. A line can't hold the "\r" in the name of a folder's custom icon, so that one is an argument.
+            let listed = entries.filter { !$0.utf8.contains(UInt8(ascii: "\r")) }, unlisted = entries.filter { $0.utf8.contains(UInt8(ascii: "\r")) }
+            let list = FileManager.default.temporaryDirectory.appendingPathComponent("Foldera-\(UUID().uuidString).txt")
+            defer { try? FileManager.default.removeItem(at: list) }
+            // -spd: entry names are matched literally, so "*" or "?" in a name isn't a wildcard.
+            if !entries.isEmpty { selection = ["-spd"] }
+            if !listed.isEmpty {
+                try Data(listed.map { "\"\($0)\"\n" }.joined().utf8).write(to: list, options: .withoutOverwriting)
+                selection += ["-scsUTF-8", "-i@" + list.path]
+            }
+            try run(sevenZip, ["x", "-y", "-aot", "-spod", "-bso0", meter == nil ? "-bsp0" : "-bsp1"] + selection + ["-o" + directory.path, "--", archive.path] + unlisted,
                     input: (password ?? "") + "\n", meter: meter, handleLine: percentLine(meter))
         } catch let failure as Failure where isPasswordFailure(failure) {
             throw PasswordRequired(archive: archive, wasWrong: password != nil)
@@ -165,13 +175,13 @@ nonisolated enum Archives {
     /// On a disk that ignores case, tar lets "A.txt" replace "a.txt": the replaced ones are then taken out with 7-Zip and kept
     /// under another name. tar does the rest because it keeps Mac metadata and reads a .tar.gz in one step.
     private static func extractTar(_ archive: URL, into directory: URL, meter: CompressionMeter?) throws {
-        var names: [String: String] = [:], clash = false
+        var names: Set<String> = [], clash = false
         // __MACOSX holds Finder metadata copies that only clutter the result.
         // Without a UTF-8 locale, tar prints letters other than A-Z as octal codes.
         try run(URL(fileURLWithPath: "/usr/bin/tar"), ["-x", "-v", "-f", archive.path, "-C", directory.path, "--exclude", "__MACOSX"],
                 environment: ["LC_ALL": "en_US.UTF-8"], meter: meter) { line in
             guard line.hasPrefix("x ") else { return false }
-            if !line.hasSuffix("/"), let other = names.updateValue(line, forKey: line.lowercased()), other != line { clash = true }
+            if !line.hasSuffix("/"), !names.insert(FileOperations.nameKey(line)).inserted { clash = true }
             return !line.contains(": ") // "x name: why it failed"
         }
         guard clash, let sevenZip, try directory.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames != true else { return }
@@ -183,11 +193,11 @@ nonisolated enum Archives {
             try run(sevenZip, ["x", "-y", "-bso0", "-bsp0", "-o" + staging.path, "--", archive.path], meter: meter)
             tar = try fm.contentsOfDirectory(at: staging, includingPropertiesForKeys: nil).first ?? archive
         }
-        let files = try list(tar).filter { !$0.isDirectory && !$0.path.split(separator: "/").contains("__MACOSX") }
-        var replaced: [[ArchiveEntry]] = Dictionary(grouping: files) { $0.path.lowercased() }.values.filter { $0.count > 1 }
+        let files = try list(tar).filter { !$0.isDirectory && !$0.path.pathParts.contains("__MACOSX") }
+        var replaced: [[ArchiveEntry]] = Dictionary(grouping: files) { FileOperations.nameKey($0.path) }.values.filter { $0.count > 1 }
             .map { same in
                 // Of one name listed twice only the last counts, as in any tar; the last of all is the one on the disk.
-                Array(same.indices.filter { index in !same[(index + 1)...].contains { $0.path == same[index].path } }.map { same[$0] }.dropLast())
+                Array(same.indices.filter { index in !same[(index + 1)...].contains { $0.path.utf8.elementsEqual(same[index].path.utf8) } }.map { same[$0] }.dropLast())
             }
         while case let round = replaced.compactMap(\.first), !round.isEmpty {
             let folder = staging.appendingPathComponent(UUID().uuidString)
@@ -238,30 +248,51 @@ nonisolated enum Archives {
         return listing.entries
     }
 
-    /// Reads `7zz l -slt` blocks ("Path = …", "Size = …", one blank line between items).
+    /// Reads `7zz l -slt` blocks ("Path = …", "Size = …", one blank line between items). A block has some 17 lines and a large
+    /// archive 100,000 blocks, so the lines that don't matter here are only compared with the start of those that do.
     struct ListingReader {
+        private struct Item {
+            let path: String
+            var isDirectory = false
+            var isSymlink = false
+            var size: Int64?
+            var modified: Date?
+        }
+
         private(set) var entries: [ArchiveEntry] = []
-        private var fields: [String: String] = [:]
+        private var item: Item?
 
         /// False for lines that aren't about an item, such as error messages.
         mutating func read(_ line: String) -> Bool {
             if line.isEmpty { finishItem(); return true }
-            guard let separator = line.range(of: " = ") else { return !fields.isEmpty }
-            let key = String(line[..<separator.lowerBound])
+            func value(after key: String) -> String? {
+                line.utf8.starts(with: key.utf8) ? String(line[line.utf8.index(line.startIndex, offsetBy: key.utf8.count)...]) : nil
+            }
             // Path is first in each block; a second one starts the next item even without a blank line.
-            if key == "Path" { finishItem() } else if fields.isEmpty { return false }
-            fields[key] = String(line[separator.upperBound...])
+            if let path = value(after: "Path = ") {
+                finishItem()
+                item = Item(path: path)
+            } else if item == nil {
+                return false
+            } else if let folder = value(after: "Folder = ") {
+                if folder == "+" { item?.isDirectory = true }
+            } else if let size = value(after: "Size = ") {
+                item?.size = Int64(size)
+            } else if let date = value(after: "Modified = ") {
+                item?.modified = parseDate(date)
+            } else if let attributes = value(after: "Attributes = ") {
+                // Like "D drwxr-xr-x", "A -rw-r--r--" or "A lrwxr-xr-x".
+                if attributes.hasPrefix("D") { item?.isDirectory = true }
+                item?.isSymlink = attributes.utf8.split(separator: UInt8(ascii: " "), omittingEmptySubsequences: false).dropFirst().contains { $0.first == UInt8(ascii: "l") }
+            }
             return true
         }
 
         mutating func finishItem() {
-            defer { fields.removeAll(keepingCapacity: true) }
-            guard let raw = fields["Path"], let path = ArchiveEntry.cleanPath(raw) else { return }
-            let attributes = fields["Attributes"] ?? ""
-            let isDirectory = fields["Folder"] == "+" || attributes.hasPrefix("D")
-            entries.append(ArchiveEntry(rawPath: raw, path: path, isDirectory: isDirectory,
-                                        isSymlink: attributes.contains(" l"), size: isDirectory ? nil : fields["Size"].flatMap { Int64($0) },
-                                        modified: fields["Modified"].flatMap(parseDate)))
+            defer { item = nil }
+            guard let item, let path = ArchiveEntry.cleanPath(item.path) else { return }
+            entries.append(ArchiveEntry(rawPath: item.path, path: path, isDirectory: item.isDirectory, isSymlink: item.isSymlink,
+                                        size: item.isDirectory ? nil : item.size, modified: item.modified))
         }
     }
 
@@ -279,13 +310,10 @@ nonisolated enum Archives {
 
     // MARK: Compress
 
-    /// Where Finder-style Compress puts the archive: "<name>.zip" (or .7z) for one item, "Archive.zip" for several,
-    /// next to the items, or in `fallbackFolder` when they're in different folders.
-    static func archiveURL(for items: [URL], format: Format = .zip, fallbackFolder: URL) -> URL? {
-        guard let first = items.first else { return nil }
-        let parent = first.deletingLastPathComponent()
-        let sameParent = items.allSatisfy { $0.deletingLastPathComponent().path == parent.path }
-        return FileOperations.uniqueURL(named: "\(defaultName(for: items)).\(format.fileExtension)", in: sameParent ? parent : fallbackFolder)
+    /// Where Compress puts the archive: next to the items, or in `fallback` when they're in different folders.
+    static func folder(for items: [URL], fallback: URL) -> URL {
+        let parents = Set(items.map { $0.deletingLastPathComponent().path })
+        return parents.count == 1 ? items[0].deletingLastPathComponent() : fallback
     }
 
     /// The archive's name without its extension: the item's own name for one item, "Archive" for several.
@@ -299,50 +327,28 @@ nonisolated enum Archives {
         return name.lowercased().hasSuffix("." + format.fileExtension) ? name : "\(name).\(format.fileExtension)"
     }
 
-    /// Compresses `items` like Finder. See `archiveURL(for:format:fallbackFolder:)` for where the archive goes.
-    static func compress(_ items: [URL], format: Format = .zip, fallbackFolder: URL, progress: TransferProgress? = nil) throws -> URL {
-        guard let archive = archiveURL(for: items, format: format, fallbackFolder: fallbackFolder) else { throw Failure(message: "Nothing to compress.") }
-        return try compress(items, options: Options(format: format), named: "\(defaultName(for: items)).\(format.fileExtension)",
-                            in: archive.deletingLastPathComponent(), progress: progress)
-    }
-
-    /// Keeps both archives, including when another job takes the chosen name before publication.
+    /// Compresses `items` into "<name>.<ext>" in `folder`, keeping both if that name is taken, also by a job that finishes first.
+    /// `progress` gets bytes read from the items. Symbolic links are stored as links and never followed, so an archive holds
+    /// only what was selected. The archive is made in a private folder, the only thing cleaned up after a failure.
     static func compress(_ items: [URL], options: Options, named name: String, in folder: URL, progress: TransferProgress? = nil) throws -> URL {
-        try createArchive(items, options: options, to: folder.appendingPathComponent(fileName(name, format: options.format)),
-                          keepingBoth: true, progress: progress)
-    }
-
-    /// Compresses `items` into `archive`, which must not exist. `progress` gets bytes read from the items.
-    /// Symbolic links are stored as links and never followed, so an archive holds only what was selected.
-    static func compress(_ items: [URL], format: Format = .zip, to archive: URL, progress: TransferProgress? = nil) throws {
-        try compress(items, options: Options(format: format), to: archive, progress: progress)
-    }
-
-    /// Compresses `items` into `archive` with the "Compress to…" choices; see `compress(_:format:to:progress:)`.
-    static func compress(_ items: [URL], options: Options, to archive: URL, progress: TransferProgress? = nil) throws {
-        _ = try createArchive(items, options: options, to: archive, keepingBoth: false, progress: progress)
-    }
-
-    /// Compress privately, then publish without replacing an existing item. Only private staging is cleaned up.
-    private static func createArchive(_ items: [URL], options: Options, to archive: URL, keepingBoth: Bool, progress: TransferProgress?) throws -> URL {
         if options.hasPassword, !Options.isValidPassword(options.password!, for: options.format) {
             throw Failure(message: L10n.text("ZIP passwords can only use English letters, digits and symbols.", language: .saved))
         }
         guard let first = items.first else { throw Failure(message: "Nothing to compress.") }
         // An archive inside a folder it compresses would end up holding part of itself.
-        for item in items { try FileOperations.rejectCopyIntoSource(item, to: archive) }
+        let name = fileName(name, format: options.format)
+        for item in items { try FileOperations.rejectCopyIntoSource(item, to: folder.appendingPathComponent(name)) }
         if progress?.isCancelled == true { throw CopyEngine.Cancelled() }
-        if !keepingBoth, FileOperations.exists(archive) { throw CocoaError(.fileWriteFileExists) }
         let fm = FileManager.default
         // Keep staging beside the destination, outside every selected directory, even when archiving the system temp folder.
-        let staging = archive.deletingLastPathComponent().appendingPathComponent(".foldera-compress-\(UUID().uuidString)", isDirectory: true)
+        let staging = folder.appendingPathComponent(".foldera-compress-\(UUID().uuidString)", isDirectory: true)
         guard mkdir(staging.path, 0o700) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         defer { try? fm.removeItem(at: staging) }
         let output = staging.appendingPathComponent("archive." + options.format.fileExtension)
         let parent = first.deletingLastPathComponent()
         let sameParent = items.allSatisfy { $0.deletingLastPathComponent().path == parent.path }
         let meter = try progress.map { progress in
-            CompressionMeter(progress: progress, archive: output, total: try items.reduce(0) { try $0 + CopyEngine.size(of: $1, progress: progress) }, name: archive.lastPathComponent)
+            CompressionMeter(progress: progress, archive: output, total: try items.reduce(0) { try $0 + CopyEngine.size(of: $1, progress: progress) }, name: name)
         }
         if sameParent {
             try compress(items.map(\.lastPathComponent), in: parent, options: options, to: output, meter: meter)
@@ -361,7 +367,7 @@ nonisolated enum Archives {
         }
         while true {
             if progress?.isCancelled == true { throw CopyEngine.Cancelled() }
-            let destination = keepingBoth ? FileOperations.uniqueURL(named: archive.lastPathComponent, in: archive.deletingLastPathComponent()) : archive
+            let destination = FileOperations.uniqueURL(named: name, in: folder)
             do {
                 if try !FileOperations.renameExclusively(output, to: destination) {
                     try CopyEngine.copy(output, to: destination, progress: TransferProgress(cancellationSource: progress), baseBytes: 0)
@@ -369,7 +375,7 @@ nonisolated enum Archives {
                 meter?.complete() // 7-Zip skips its last percentages when it finishes quickly
                 progress?.setCurrentName(destination.lastPathComponent)
                 return destination
-            } catch where keepingBoth && ((error as? POSIXError)?.code == .EEXIST || (error as? CocoaError)?.code == .fileWriteFileExists) {
+            } catch where (error as? POSIXError)?.code == .EEXIST || (error as? CocoaError)?.code == .fileWriteFileExists {
                 continue
             }
         }

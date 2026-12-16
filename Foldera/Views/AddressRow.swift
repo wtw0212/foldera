@@ -33,8 +33,8 @@ struct AddressRow: View {
 
     @ViewBuilder
     private func historyMenu(_ urls: [URL], back: Bool) -> some View {
-        ForEach(Array(urls.prefix(15).enumerated()), id: \.offset) { _, url in
-            Button(BrowserTab.pathName(of: url)) { tab.jump(toHistory: url, back: back) }
+        ForEach(Array(urls.prefix(15).enumerated()), id: \.offset) { offset, url in
+            Button(BrowserTab.pathName(of: url)) { tab.jump(steps: offset + 1, back: back) }
         }
     }
 }
@@ -105,16 +105,8 @@ private struct AddressBar: View {
         let input = text.trimmingCharacters(in: .whitespaces)
         model.isEditingAddress = false
         guard !input.isEmpty else { return }
-        if input.lowercased() == "this mac" || input == L10n.text("This Mac") {
-            tab.navigate(to: BrowserTab.thisMacURL)
-            return
-        }
-        if input.lowercased() == "network" || input == L10n.text("Network") {
-            tab.navigate(to: BrowserTab.networkURL)
-            return
-        }
-        if input.lowercased() == "recent" || input == L10n.text("Recent") {
-            tab.navigate(to: BrowserTab.recentURL)
+        if let page = BrowserTab.pageNames.first(where: { input.lowercased() == $0.value.lowercased() || input == L10n.text($0.value) }) {
+            tab.navigate(to: page.key)
             return
         }
         if input.contains("://") || input.lowercased().hasPrefix("mailto:"), let url = URL(string: input) {
@@ -219,7 +211,7 @@ struct Breadcrumbs: View {
 
     /// The location's folders from This Mac down, e.g. This Mac › Macintosh HD › Users › me › Documents.
     static func segments(for url: URL) -> [URL] {
-        guard url != BrowserTab.thisMacURL, url != BrowserTab.networkURL, url != BrowserTab.recentURL else { return [url] }
+        guard BrowserTab.pageNames[url] == nil else { return [url] }
         if let location = url.archiveLocation {
             // The archive's folders on disk, then the archive and the folders inside it.
             return segments(for: location.archive.deletingLastPathComponent()) + location.ancestors.map(\.url)
@@ -227,7 +219,7 @@ struct Breadcrumbs: View {
         if let endpoint = url.remoteEndpoint {
             var result = [endpoint.root]
             var path = ""
-            for component in url.remotePath.split(separator: "/") {
+            for component in url.remotePath.pathParts {
                 path += "/" + component
                 result.append(endpoint.url(path: path))
             }
@@ -241,7 +233,7 @@ struct Breadcrumbs: View {
             if current.path == volume.standardizedFileURL.path || current.path == "/" { break }
             current = current.deletingLastPathComponent()
         }
-        return [BrowserTab.thisMacURL] + result.reversed()
+        return [BrowserTab.thisMacURL] + result.reversed().map(\.normalizedFileURL)
     }
 }
 
@@ -319,41 +311,14 @@ enum SubfolderMenu {
             let folders = entries
                 .filter { $0.isDirectory && (showHidden || !$0.name.hasPrefix(".")) }
                 .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-            for folder in folders {
-                let target = endpoint.url(path: folder.path)
-                let item = ClosureMenuItem(folder.name, image: FileIcons.folder) { tab.navigate(to: target) }
-                if RemotePath.isWithin(tab.url.remotePath, folder.path), tab.url.remoteEndpoint == endpoint {
-                    let bold = NSFontManager.shared.convert(.menuFont(ofSize: 0), toHaveTrait: .boldFontMask)
-                    item.attributedTitle = NSAttributedString(string: item.title, attributes: [.font: bold])
-                }
-                menu.addItem(item)
-            }
+            add(folders.map { endpoint.url(path: $0.path) }, to: menu, tab: tab)
         }
-        if menu.items.isEmpty {
-            let empty = NSMenuItem(title: L10n.text(url == BrowserTab.networkURL ? "No servers" : "No subfolders"), action: nil, keyEquivalent: "")
-            empty.isEnabled = false
-            menu.addItem(empty)
-        }
+        if menu.items.isEmpty { addNote(url == BrowserTab.networkURL ? L10n.text("No servers") : L10n.text("No subfolders"), to: menu) }
         return menu
     }
 
     static func make(for url: URL, tab: BrowserTab) -> NSMenu {
         let menu = NSMenu()
-        if let location = url.archiveLocation {
-            let folders = ((try? ArchiveCatalog.shared.children(of: location)) ?? [])
-                .filter(\.isDirectory)
-                .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-            for folder in folders {
-                let target = location.child(folder).url
-                menu.addItem(ClosureMenuItem(folder.name, image: FileIcons.folder) { tab.navigate(to: target) })
-            }
-            if folders.isEmpty {
-                let empty = NSMenuItem(title: L10n.text("No subfolders"), action: nil, keyEquivalent: "")
-                empty.isEnabled = false
-                menu.addItem(empty)
-            }
-            return menu
-        }
         if url == BrowserTab.thisMacURL {
             for volume in VolumeMonitor.shared.volumes {
                 let icon = FileIcons.icon(forPath: volume.url).copy() as? NSImage
@@ -362,35 +327,35 @@ enum SubfolderMenu {
             }
             return menu
         }
-        let showHidden = AppSettings.shared.showHiddenFiles
-        let children = (try? FileManager.default.contentsOfDirectory(
-            at: url,
-            includingPropertiesForKeys: [.isDirectoryKey, .isPackageKey, .isHiddenKey],
-            options: showHidden ? [] : [.skipsHiddenFiles]
-        )) ?? []
-        let folders = children
-            .filter { child in
-                let values = try? child.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
-                return values?.isDirectory == true && values?.isPackage != true
-            }
-            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
-        if folders.isEmpty {
-            let empty = NSMenuItem(title: L10n.text("No subfolders"), action: nil, keyEquivalent: "")
-            empty.isEnabled = false
-            menu.addItem(empty)
+        if let location = url.archiveLocation {
+            let folders = ((try? ArchiveCatalog.shared.children(of: location)) ?? [])
+                .filter(\.isDirectory)
+                .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            add(folders.map { location.child($0).url }, to: menu, tab: tab)
+        } else {
+            add(FolderTree.subfolders(of: url), to: menu, tab: tab)
         }
-        let image = FileIcons.folder
+        if menu.items.isEmpty { addNote(L10n.text("No subfolders"), to: menu) }
+        return menu
+    }
+
+    /// The folder that leads to the one on screen is bold.
+    private static func add(_ folders: [URL], to menu: NSMenu, tab: BrowserTab) {
+        let shown = Set(Breadcrumbs.segments(for: tab.url))
         for folder in folders {
-            let item = ClosureMenuItem(BrowserTab.pathName(of: folder), image: image) {
-                tab.navigate(to: folder)
-            }
-            if tab.url.path.hasPrefix(folder.path + "/") || tab.url == folder.normalizedFileURL {
+            let item = ClosureMenuItem(BrowserTab.pathName(of: folder), image: FileIcons.folder) { tab.navigate(to: folder) }
+            if shown.contains(folder) {
                 let bold = NSFontManager.shared.convert(.menuFont(ofSize: 0), toHaveTrait: .boldFontMask)
                 item.attributedTitle = NSAttributedString(string: item.title, attributes: [.font: bold])
             }
             menu.addItem(item)
         }
-        return menu
+    }
+
+    private static func addNote(_ text: String, to menu: NSMenu) {
+        let note = NSMenuItem(title: text, action: nil, keyEquivalent: "")
+        note.isEnabled = false
+        menu.addItem(note)
     }
 }
 

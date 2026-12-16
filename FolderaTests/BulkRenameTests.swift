@@ -84,11 +84,8 @@ struct BulkRenameTests {
 
     @Test func swapsNamesSafely() throws {
         let fm = FileManager.default
-        let dir = fm.temporaryDirectory.appendingPathComponent("FolderaBulk-\(UUID().uuidString)")
-        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        let a = dir.appendingPathComponent("a.txt"), b = dir.appendingPathComponent("b.txt")
-        try Data("A".utf8).write(to: a)
-        try Data("B".utf8).write(to: b)
+        let directory = try TestDirectory()
+        let a = try directory.file("a.txt", contents: "A"), b = try directory.file("b.txt", contents: "B")
         try BulkRename.apply([(a, b), (b, a)])
         #expect(try String(contentsOf: a, encoding: .utf8) == "B")
         #expect(try String(contentsOf: b, encoding: .utf8) == "A")
@@ -96,11 +93,9 @@ struct BulkRenameTests {
 
     @Test func finalFailureRollsBackFinalizedNamesAndDependencies() throws {
         let fm = FileManager.default
-        let root = fm.temporaryDirectory.appendingPathComponent("FolderaRollback-\(UUID())")
-        try fm.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: root) }
-        let a = root.appendingPathComponent("a"), b = root.appendingPathComponent("b"), c = root.appendingPathComponent("c")
-        let invalid = root.appendingPathComponent(String(repeating: "z", count: 4000))
+        let directory = try TestDirectory()
+        let a = directory.path("a"), b = directory.path("b"), c = directory.path("c")
+        let invalid = directory.path(String(repeating: "z", count: 4000))
         try Data("A".utf8).write(to: a)
         try Data("B".utf8).write(to: b)
         try Data("C".utf8).write(to: c)
@@ -108,20 +103,17 @@ struct BulkRenameTests {
         #expect(try String(contentsOf: a, encoding: .utf8) == "A")
         #expect(try String(contentsOf: b, encoding: .utf8) == "B")
         #expect(try String(contentsOf: c, encoding: .utf8) == "C")
-        #expect(Set(try fm.contentsOfDirectory(atPath: root.path)) == ["a", "b", "c"])
+        #expect(Set(try fm.contentsOfDirectory(atPath: directory.url.path)) == ["a", "b", "c"])
     }
 
     @Test func stagingFailureRestoresEarlierItems() throws {
         let fm = FileManager.default
-        let root = fm.temporaryDirectory.appendingPathComponent("FolderaStage-\(UUID())")
-        try fm.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: root) }
-        let a = root.appendingPathComponent("a")
-        try Data("A".utf8).write(to: a)
+        let directory = try TestDirectory()
+        let a = try directory.file("a", contents: "A")
         #expect(throws: (any Error).self) {
-            try BulkRename.apply([(a, root.appendingPathComponent("x")), (root.appendingPathComponent("missing"), root.appendingPathComponent("y"))])
+            try BulkRename.apply([(a, directory.path("x")), (directory.path("missing"), directory.path("y"))])
         }
         #expect(try String(contentsOf: a, encoding: .utf8) == "A")
-        #expect(try fm.contentsOfDirectory(atPath: root.path) == ["a"])
+        #expect(try fm.contentsOfDirectory(atPath: directory.url.path) == ["a"])
     }
 }

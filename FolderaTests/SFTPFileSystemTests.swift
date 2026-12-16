@@ -213,13 +213,19 @@ struct SFTPFileSystemTests {
     @Test func pipelinedTransfersKeepEveryByteInOrder() async throws {
         let server = try LocalSSHServer(), local = try TestDirectory()
         let sftp = try await server.connect()
-        let size = 5 * 1024 * 1024 + 12_345
-        let source = local.path("source.bin")
-        try Data((0..<size).map { UInt8(truncatingIfNeeded: $0 &* 2_654_435_761 >> 13) }).write(to: source)
-        let remote = RemotePath.join(local.url.path, "remote.bin"), back = local.path("back.bin")
-        try await sftp.upload(source, to: remote) { _ in }
-        try await sftp.download(remote, to: back) { _ in }
-        #expect(try Data(contentsOf: back) == Data(contentsOf: source))
+        let chunk = SFTPFileSystem.chunkSize, write = SFTPFileSystem.writeSize, pipeline = chunk * SFTPFileSystem.pipelineDepth
+        let sizes = [0, 1, write - 1, write, write + 1, chunk - 1, chunk, chunk + 1, pipeline, pipeline + 1, 5 * 1024 * 1024 + 12_345]
+        let bytes = Data((0..<sizes.max()!).map { UInt8(truncatingIfNeeded: $0 &* 2_654_435_761 >> 13) })
+        // One alone, which gets the whole pipeline, then all at once, which share it.
+        for group in [[sizes.last!], sizes] {
+            _ = try await inParallel(group) { size in
+                let source = local.path("\(group.count)-\(size)"), back = local.path("\(group.count)-\(size).back")
+                try bytes.prefix(size).write(to: source)
+                try await sftp.upload(source, to: source.path + ".remote") { _ in }
+                try await sftp.download(source.path + ".remote", to: back) { _ in }
+                #expect(try Data(contentsOf: back) == bytes.prefix(size), "\(size) bytes")
+            }
+        }
         await sftp.close()
     }
 
@@ -268,11 +274,7 @@ struct SFTPFileSystemTests {
     @Test func rsaKeysSendTheSSHRSABlobWithSHA2Algorithms() throws {
         let directory = try TestDirectory()
         let key = directory.path("rsa")
-        let keygen = Process()
-        keygen.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
-        keygen.arguments = ["-q", "-t", "rsa", "-m", "PEM", "-N", "", "-C", "foldera-tests", "-f", key.path]
-        try keygen.run()
-        keygen.waitUntilExit()
+        try runTool("/usr/bin/ssh-keygen", ["-q", "-t", "rsa", "-m", "PEM", "-N", "", "-C", "foldera-tests", "-f", key.path])
         let expectedBlob = try String(contentsOf: key.appendingPathExtension("pub"), encoding: .utf8).split(separator: " ")[1]
         let keys = try SSHPrivateKey.privateKeys(try String(contentsOf: key, encoding: .utf8), passphrase: nil)
         // RFC 8332: the algorithm names SHA-2, but the key blob is still "ssh-rsa", e, n, exactly as ssh-keygen writes it.
@@ -282,8 +284,8 @@ struct SFTPFileSystemTests {
     }
 
     @Test func onlyPlainNamesAreItemsOfAFolder() {
-        #expect(["a", "...", "a b", ".hidden", "é"].allSatisfy(SFTPFileSystem.isChildName))
-        #expect(!["", ".", "..", "/", "../x", "a/b", "a\0b"].contains(where: SFTPFileSystem.isChildName))
+        #expect(["a", "...", "a b", ".hidden", "é"].allSatisfy { $0.isItemName })
+        #expect(!["", ".", "..", "/", "../x", "a/b", "a\0b"].contains { $0.isItemName })
     }
 
     /// macOS's ssh-keygen drops the scalar's leading zeros, so about half of its P-521 keys are a byte short.
@@ -291,11 +293,7 @@ struct SFTPFileSystemTests {
         let directory = try TestDirectory()
         for index in 0..<8 {
             let key = directory.path("key\(index)")
-            let keygen = Process()
-            keygen.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
-            keygen.arguments = ["-q", "-t", "ecdsa", "-b", "521", "-m", "PEM", "-N", "", "-f", key.path]
-            try keygen.run()
-            keygen.waitUntilExit()
+            try runTool("/usr/bin/ssh-keygen", ["-q", "-t", "ecdsa", "-b", "521", "-m", "PEM", "-N", "", "-f", key.path])
             #expect(throws: Never.self) { try SSHPrivateKey.privateKeys(try String(contentsOf: key, encoding: .utf8), passphrase: nil) }
         }
     }

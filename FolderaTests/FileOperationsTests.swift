@@ -4,13 +4,10 @@ import Testing
 
 @MainActor
 struct FileOperationsTests {
-    private let directory: URL
+    private let folder: TestDirectory
+    private var directory: URL { folder.url }
 
-    init() throws {
-        directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("FolderaTests-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-    }
+    init() throws { folder = try TestDirectory() }
 
     private func touch(_ name: String) {
         FileManager.default.createFile(atPath: directory.appendingPathComponent(name).path, contents: Data())
@@ -20,15 +17,6 @@ struct FileOperationsTests {
         #expect(try FileOperations.newFolder(in: directory).lastPathComponent == "New folder")
         #expect(try FileOperations.newFolder(in: directory).lastPathComponent == "New folder (2)")
         #expect(try FileOperations.newFolder(in: directory).lastPathComponent == "New folder (3)")
-    }
-
-    @Test func copyIntoSameFolderAddsCopySuffix() async throws {
-        touch("report.txt")
-        let source = directory.appendingPathComponent("report.txt")
-        let first = try await FileOperations.copy([source], into: directory)
-        let second = try await FileOperations.copy([source], into: directory)
-        #expect(first.map(\.lastPathComponent) == ["report - Copy.txt"])
-        #expect(second.map(\.lastPathComponent) == ["report - Copy (2).txt"])
     }
 
     @Test func renameRejectsInvalidAndDuplicateNames() throws {
@@ -65,15 +53,14 @@ struct FileOperationsTests {
 struct CopyEngineTests {
     @Test @MainActor func fallbackFailureJournalsOnlyItsOwnedRoot() throws {
         let fm = FileManager.default
-        let root = fm.temporaryDirectory.appendingPathComponent("FolderaFallback-\(UUID())")
-        let source = root.appendingPathComponent("source"), destination = root.appendingPathComponent("destination")
+        let directory = try TestDirectory()
+        let source = directory.path("source"), destination = directory.path("destination")
         try fm.createDirectory(at: source, withIntermediateDirectories: true)
         let blocked = source.appendingPathComponent("blocked")
         try Data("must survive".utf8).write(to: blocked)
         try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: blocked.path)
         defer {
             try? fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: blocked.path)
-            try? fm.removeItem(at: root)
         }
         do {
             try CopyEngine.copyExclusively(source, to: destination, progress: TransferProgress(), baseBytes: 0)
@@ -91,15 +78,14 @@ struct CopyEngineTests {
 
     @Test func fallbackPreservesSymbolicLinksAndReadOnlyDirectoryMetadata() throws {
         let fm = FileManager.default
-        let root = fm.temporaryDirectory.appendingPathComponent("FolderaFallbackLinks-\(UUID())")
-        let source = root.appendingPathComponent("source"), destination = root.appendingPathComponent("destination")
+        let directory = try TestDirectory()
+        let source = directory.path("source"), destination = directory.path("destination")
         try fm.createDirectory(at: source, withIntermediateDirectories: true)
         try fm.createSymbolicLink(atPath: source.appendingPathComponent("link").path, withDestinationPath: "missing-target")
         try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: source.path)
         defer {
             try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: source.path)
             try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: destination.path)
-            try? fm.removeItem(at: root)
         }
         try CopyEngine.copyExclusively(source, to: destination, progress: TransferProgress(), baseBytes: 0)
         #expect(try fm.destinationOfSymbolicLink(atPath: destination.appendingPathComponent("link").path) == "missing-target")
@@ -108,45 +94,39 @@ struct CopyEngineTests {
 
     @Test func copiesFolderTreeAndReportsBytes() throws {
         let fm = FileManager.default
-        let root = fm.temporaryDirectory.appendingPathComponent("FolderaCopy-\(UUID().uuidString)")
-        let source = root.appendingPathComponent("src/inner")
-        try fm.createDirectory(at: source, withIntermediateDirectories: true)
+        let directory = try TestDirectory()
+        let source = try directory.folder("src/inner")
         try Data(repeating: 7, count: 10_000).write(to: source.appendingPathComponent("a.bin"))
-        try Data(repeating: 1, count: 2_000).write(to: root.appendingPathComponent("src/b.bin"))
+        try Data(repeating: 1, count: 2_000).write(to: directory.path("src/b.bin"))
 
         let progress = TransferProgress()
-        let destination = root.appendingPathComponent("dst")
-        #expect(try CopyEngine.size(of: root.appendingPathComponent("src")) == 12_000)
-        try CopyEngine.copy(root.appendingPathComponent("src"), to: destination, progress: progress, baseBytes: 0)
+        let destination = directory.path("dst")
+        #expect(try CopyEngine.size(of: directory.path("src")) == 12_000)
+        try CopyEngine.copy(directory.path("src"), to: destination, progress: progress, baseBytes: 0)
         #expect(fm.fileExists(atPath: destination.appendingPathComponent("inner/a.bin").path))
         #expect(fm.fileExists(atPath: destination.appendingPathComponent("b.bin").path))
     }
 
     @Test func refusesToOverwriteAndKeepsExistingItem() throws {
         let fm = FileManager.default
-        let root = fm.temporaryDirectory.appendingPathComponent("FolderaCopy-\(UUID().uuidString)")
-        try fm.createDirectory(at: root, withIntermediateDirectories: true)
-        let a = root.appendingPathComponent("a.txt"), b = root.appendingPathComponent("b.txt")
-        try Data("a".utf8).write(to: a)
-        try Data("b".utf8).write(to: b)
+        let directory = try TestDirectory()
+        let a = try directory.file("a.txt", contents: "a"), b = try directory.file("b.txt", contents: "b")
         #expect(throws: (any Error).self) { try CopyEngine.copy(a, to: b, progress: TransferProgress(), baseBytes: 0) }
         #expect(try String(contentsOf: b, encoding: .utf8) == "b")
     }
 
     @Test func unreadableChildFailsAndPreservesSource() throws {
         let fm = FileManager.default
-        let root = fm.temporaryDirectory.appendingPathComponent("FolderaUnreadable-\(UUID())")
-        let source = root.appendingPathComponent("source")
-        try fm.createDirectory(at: source, withIntermediateDirectories: true)
+        let directory = try TestDirectory()
+        let source = try directory.folder("source")
         let blocked = source.appendingPathComponent("blocked")
         try Data("good".utf8).write(to: source.appendingPathComponent("good"))
         try Data("must survive".utf8).write(to: blocked)
         try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: blocked.path)
         defer {
             try? fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: blocked.path)
-            try? fm.removeItem(at: root)
         }
-        let destination = root.appendingPathComponent("destination")
+        let destination = directory.path("destination")
         #expect(throws: (any Error).self) { try CopyEngine.copy(source, to: destination, progress: TransferProgress(), baseBytes: 0) }
         #expect(FileOperations.exists(blocked))
         #expect(!FileOperations.exists(destination))
@@ -154,10 +134,8 @@ struct CopyEngineTests {
 
     @Test func cancellationDoesNotRemoveDanglingDestination() throws {
         let fm = FileManager.default
-        let root = fm.temporaryDirectory.appendingPathComponent("FolderaDangling-\(UUID())")
-        try fm.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: root) }
-        let source = root.appendingPathComponent("source"), destination = root.appendingPathComponent("destination")
+        let directory = try TestDirectory()
+        let source = directory.path("source"), destination = directory.path("destination")
         try Data("source".utf8).write(to: source)
         try fm.createSymbolicLink(atPath: destination.path, withDestinationPath: "missing-target")
         let progress = TransferProgress()
@@ -168,10 +146,8 @@ struct CopyEngineTests {
 
     @Test func atomicCommitNeverReplacesExistingItems() throws {
         let fm = FileManager.default
-        let root = fm.temporaryDirectory.appendingPathComponent("FolderaCommit-\(UUID())")
-        try fm.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: root) }
-        let staged = root.appendingPathComponent("staged"), destination = root.appendingPathComponent("destination")
+        let directory = try TestDirectory()
+        let staged = directory.path("staged"), destination = directory.path("destination")
         try Data("copy".utf8).write(to: staged)
         try Data("unrelated".utf8).write(to: destination)
         #expect(throws: (any Error).self) { try FileOperations.moveItem(staged, to: destination) }
@@ -186,14 +162,12 @@ struct CopyEngineTests {
 
     @Test func nativePathsRejectNullInsteadOfUsingTruncatedName() throws {
         let fm = FileManager.default
-        let root = fm.temporaryDirectory.appendingPathComponent("FolderaNull-\(UUID())")
-        try fm.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: root) }
-        let source = root.appendingPathComponent("source")
-        let destination = root.appendingPathComponent("destination\0suffix")
+        let directory = try TestDirectory()
+        let source = directory.path("source")
+        let destination = directory.url.appendingPathComponent("destination\0suffix") // `path` would leave out the rest
         try Data("source".utf8).write(to: source)
         #expect(throws: FileOperations.OperationError.self) { try FileOperations.moveItem(source, to: destination) }
         #expect(throws: FileOperations.OperationError.self) { try CopyEngine.copy(source, to: destination, progress: TransferProgress(), baseBytes: 0) }
-        #expect(try fm.contentsOfDirectory(atPath: root.path) == ["source"])
+        #expect(try fm.contentsOfDirectory(atPath: directory.url.path) == ["source"])
     }
 }

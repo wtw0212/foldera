@@ -47,15 +47,4 @@ struct FileOperationEdgeTests {
         #expect(FileOperations.exists(link) && !FileManager.default.fileExists(atPath: link.path))
         #expect(!FileOperations.exists(directory.path("missing")))
     }
-
-    @Test func moveKeepsExistingDestinationAndSameParentIsANoOp() async throws {
-        let directory = try TestDirectory()
-        let source = try directory.file("note.txt", contents: "source")
-        let target = try directory.folder("target")
-        let existing = try directory.file("target/note.txt", contents: "keep")
-        #expect(try await FileOperations.move([source], into: directory.url) == [source])
-        let moved = try await FileOperations.move([source], into: target)
-        #expect(moved == [directory.path("target/note (2).txt")] && !FileOperations.exists(source))
-        #expect(try String(contentsOf: existing, encoding: .utf8) == "keep")
-    }
 }

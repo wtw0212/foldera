@@ -64,10 +64,7 @@ final class QuickAccess {
 
     /// Standard folders keep their colored icons; anything else shows as a folder.
     static func location(for url: URL) -> Location {
-        if let standard = (StandardLocations.pinned + [StandardLocations.home]).first(where: { $0.url.normalizedFileURL == url }) {
-            return standard
-        }
-        return Location(
+        StandardLocations.at(url) ?? Location(
             url: url,
             title: FileManager.default.displayName(atPath: url.path),
             symbol: "folder_filled",
@@ -87,12 +84,10 @@ final class FolderTree {
     }
 
     private var expanded: Set<String> = []
-    private var children: [String: [URL]] = [:]
+    /// No entry until loaded; empty when the folder has no subfolders.
+    private(set) var children: [String: [URL]] = [:]
 
     func isExpanded(_ key: String) -> Bool { expanded.contains(key) }
-
-    /// nil until loaded; empty when the folder has no subfolders.
-    func knownChildren(_ key: String) -> [URL]? { children[key] }
 
     func toggle(_ key: String, url: URL) {
         if expanded.contains(key) {
@@ -119,19 +114,14 @@ final class FolderTree {
         return result
     }
 
-    private static func subfolders(of url: URL) -> [URL] {
+    static func subfolders(of url: URL) -> [URL] {
         let showHidden = AppSettings.shared.showHiddenFiles
-        let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey, .isHiddenKey]
         let items = (try? FileManager.default.contentsOfDirectory(
             at: url,
-            includingPropertiesForKeys: keys,
+            includingPropertiesForKeys: [.isDirectoryKey, .isPackageKey, .isHiddenKey],
             options: showHidden ? [] : [.skipsHiddenFiles]
         )) ?? []
-        return items
-            .filter { item in
-                let values = try? item.resourceValues(forKeys: Set(keys))
-                return values?.isDirectory == true && values?.isPackage != true
-            }
+        return QuickAccess.pinnableFolders(items)
             .map(\.normalizedFileURL)
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
     }

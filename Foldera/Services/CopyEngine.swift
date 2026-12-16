@@ -21,6 +21,11 @@ nonisolated final class TransferProgress: @unchecked Sendable {
     func setCurrentName(_ name: String) { lock.withLock { _currentName = name } }
 }
 
+nonisolated extension Error {
+    /// The user cancelled, perhaps after part of the work was done.
+    var isCancellation: Bool { ((self as? FileChange.Failure)?.cause ?? self) is CopyEngine.Cancelled }
+}
+
 /// Copies files and folders with `copyfile(3)`: clones on APFS when possible, preserves metadata,
 /// and reports byte-level progress.
 nonisolated enum CopyEngine {
@@ -46,10 +51,7 @@ nonisolated enum CopyEngine {
     /// Copies `source` to `destination` (which must not exist). `baseBytes` is the progress already
     /// completed by earlier items. Only staging is cleaned up; surviving fallback copies are journaled.
     static func copy(_ source: URL, to destination: URL, progress: TransferProgress, baseBytes: Int64) throws {
-        guard source.isFileURL, destination.isFileURL, !source.path.isEmpty, !destination.path.isEmpty,
-              !source.path(percentEncoded: false).contains("\0"), !destination.path(percentEncoded: false).contains("\0") else {
-            throw FileOperations.OperationError.invalidName(destination.lastPathComponent)
-        }
+        try FileOperations.requirePaths(source, destination)
         try FileOperations.rejectCopyIntoSource(source, to: destination)
         let fm = FileManager.default
         guard !FileOperations.exists(destination) else {
@@ -156,10 +158,10 @@ nonisolated enum CopyEngine {
         let state = copyfile_state_alloc()
         guard state != nil else { throw POSIXError(.ENOMEM) }
         defer { copyfile_state_free(state) }
-        let callback: copyfile_callback_t = { what, stage, state, source, _, ctx in
+        let callback: copyfile_callback_t = { what, stage, state, _, _, ctx in
             guard let ctx else { return COPYFILE_CONTINUE }
             let context = Unmanaged<CallbackContext>.fromOpaque(ctx).takeUnretainedValue()
-            return context.handle(what: what, stage: stage, state: state, source: source)
+            return context.handle(what: what, stage: stage, state: state)
         }
         copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CB), unsafeBitCast(callback, to: UnsafeRawPointer.self))
         copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CTX), Unmanaged.passUnretained(context).toOpaque())
@@ -177,33 +179,24 @@ nonisolated enum CopyEngine {
 
     private final class CallbackContext {
         let progress: TransferProgress
-        var finishedBytes: Int64
+        let baseBytes: Int64
         var errorCode: Int32?
 
         init(progress: TransferProgress, baseBytes: Int64) {
             self.progress = progress
-            self.finishedBytes = baseBytes
+            self.baseBytes = baseBytes
         }
 
-        func handle(what: Int32, stage: Int32, state: copyfile_state_t?, source: UnsafePointer<CChar>?) -> Int32 {
+        func handle(what: Int32, stage: Int32, state: copyfile_state_t?) -> Int32 {
             if stage == COPYFILE_ERR {
                 errorCode = errno
                 return COPYFILE_QUIT
             }
             if progress.isCancelled { return COPYFILE_QUIT }
-            switch (what, stage) {
-            case (COPYFILE_RECURSE_FILE, COPYFILE_START):
-                if let source { progress.setCurrentName((String(cString: source) as NSString).lastPathComponent) }
-            case (COPYFILE_RECURSE_FILE, COPYFILE_FINISH):
-                var info = stat()
-                if let source, lstat(source, &info) == 0 { finishedBytes += Int64(info.st_size) }
-                progress.setCompleted(finishedBytes)
-            case (COPYFILE_COPY_DATA, COPYFILE_PROGRESS):
+            if what == COPYFILE_COPY_DATA, stage == COPYFILE_PROGRESS {
                 var copied: off_t = 0
                 copyfile_state_get(state, UInt32(COPYFILE_STATE_COPIED), &copied)
-                progress.setCompleted(finishedBytes + Int64(copied))
-            default:
-                break
+                progress.setCompleted(baseBytes + Int64(copied))
             }
             return COPYFILE_CONTINUE
         }

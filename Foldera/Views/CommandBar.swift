@@ -71,24 +71,18 @@ struct CommandBar: View {
 
             VerticalSeparator()
 
-            if tab.isInsideArchive {
+            if tab.isInsideArchive || !tab.selectedArchives.isEmpty {
                 Button {
-                    tab.extractFromArchiveChoosingDestination()
+                    if tab.isInsideArchive {
+                        tab.extractFromArchiveChoosingDestination()
+                    } else {
+                        tab.extractChoosingDestination(tab.selectedArchives)
+                    }
                 } label: {
                     labeled(L10n.text("Extract"), symbol: "folder_zip_regular")
                 }
                 .buttonStyle(SubtleButtonStyle())
-                .hint(tab.hasSelection ? L10n.text("Extract the selected items to a folder you choose")
-                                       : L10n.text("Extract everything in this archive to a folder you choose"))
-                .accessibilityIdentifier("extract-archive")
-            } else if !tab.selectedArchives.isEmpty {
-                Button {
-                    tab.extractSelectionChoosingDestination()
-                } label: {
-                    labeled(L10n.text("Extract"), symbol: "folder_zip_regular")
-                }
-                .buttonStyle(SubtleButtonStyle())
-                .hint(L10n.text("Extract the selected archive to a folder you choose"))
+                .hint(extractHint)
                 .accessibilityIdentifier("extract-archive")
             }
 
@@ -126,6 +120,12 @@ struct CommandBar: View {
         }
         .padding(.horizontal, 8)
         .frame(height: 44)
+    }
+
+    private var extractHint: String {
+        guard tab.isInsideArchive else { return L10n.text("Extract the selected archive to a folder you choose") }
+        return tab.hasSelection ? L10n.text("Extract the selected items to a folder you choose")
+                                : L10n.text("Extract everything in this archive to a folder you choose")
     }
 
     private func labeled(_ title: String, symbol: String, tint: Color? = nil, dropdown: Bool = false) -> some View {

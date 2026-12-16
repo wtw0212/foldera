@@ -48,6 +48,22 @@ nonisolated struct FileItem: Identifiable, Hashable, Sendable {
         self.kind = isDirectory && !isPackage ? "Folder" : type.name
     }
 
+    /// An item on a server or inside an archive, of which only this much is known.
+    init(url: URL, listedAs name: String, isDirectory: Bool, size: Int64?, modified: Date?) {
+        let type = TypeNames.shared(isDirectory ? .folder : UTType(filenameExtension: (name as NSString).pathExtension))
+        self.url = url
+        self.name = name
+        self.isDirectory = isDirectory
+        self.isPackage = false
+        self.isVolume = false
+        self.isHidden = name.hasPrefix(".")
+        self.size = isDirectory ? nil : size
+        self.dateModified = modified
+        self.dateCreated = nil
+        self.kind = isDirectory ? "Folder" : type.name
+        self.contentType = type.type
+    }
+
     /// Name shown in the list; extensions are hidden like Windows unless the user turns them on.
     func title(showExtensions: Bool) -> String {
         if showExtensions || isNavigable { return name }
@@ -60,28 +76,65 @@ nonisolated extension URL {
     /// Standardized file URL without a trailing slash, so URLs for the same item always compare equal
     /// (directory listings add a trailing slash to folders; URLs we build do not).
     var normalizedFileURL: URL {
-        if isRemote, let endpoint = remoteEndpoint { return endpoint.url(path: remotePath) }
-        if let archiveLocation { return archiveLocation.url }
-        guard isFileURL else { return self } // e.g. the "This Mac" page
+        // First, as this runs for every item of a folder, and looking at the scheme for the others takes a while.
+        guard isFileURL else {
+            if isRemote, let endpoint = remoteEndpoint { return endpoint.url(path: remotePath) }
+            return archiveLocation?.url ?? self // itself for, e.g., the "This Mac" page
+        }
         // Standardizing was the slowest part of listing a folder, so skip it for paths it wouldn't change.
+        // It also shortens the links in /private.
         let path = path
-        return URL(fileURLWithPath: Self.isStandardPath(path) ? path : standardizedFileURL.path, isDirectory: false)
+        if !path.hasPrefix("/private"), path.isNormalPath { return URL(fileURLWithPath: path, isDirectory: false) }
+        var standard = self
+        if path.lastPathPart.isItemName, path.pathParts.contains("..") {
+            // With ".." in the path, standardizing would also follow a link at the end, and Delete would get what it points to.
+            standard = deletingLastPathComponent().standardizedFileURL.appendingPathComponent(path.lastPathPart, isDirectory: false)
+        }
+        return URL(fileURLWithPath: standard.standardizedFileURL.path, isDirectory: false)
+    }
+}
+
+/// Paths as text. These work on bytes: to Swift, "/" and an accent after it are one character, but to a disk, a server and
+/// an archive that "/" still ends one name and starts the next.
+nonisolated extension String {
+    /// The names in a path, without empty ones.
+    var pathParts: [Substring] { utf8.split(separator: UInt8(ascii: "/")).map { Substring($0) } }
+
+    /// What follows the last "/".
+    var lastPathPart: String {
+        guard let slash = utf8.lastIndex(of: UInt8(ascii: "/")) else { return self }
+        return String(self[utf8.index(after: slash)...])
     }
 
-    /// Absolute, with no empty, "." or ".." component, and not in /private, whose links standardizing shortens.
-    private static func isStandardPath(_ path: String) -> Bool {
-        guard path.utf8.first == UInt8(ascii: "/"), !path.hasPrefix("/private") else { return false }
-        var length = 0, dots = 0
-        for byte in path.utf8.dropFirst() {
-            if byte == UInt8(ascii: "/") {
-                if length == dots, length < 3 { return false }
-                (length, dots) = (0, 0)
-            } else {
-                length += 1
-                if byte == UInt8(ascii: ".") { dots += 1 }
+    /// What comes before the last "/": "" for a name on its own, and for an item of "/".
+    var parentPath: String {
+        guard let slash = utf8.lastIndex(of: UInt8(ascii: "/")) else { return "" }
+        return String(self[..<slash])
+    }
+
+    /// Can name an item directly in a folder: "../x" leads elsewhere, and "." back to the same folder.
+    var isItemName: Bool {
+        !isEmpty && self != "." && self != ".." && !utf8.contains { $0 == UInt8(ascii: "/") || $0 == 0 }
+    }
+
+    /// Absolute, with no empty, "." or ".." part, other than "/" itself.
+    var isNormalPath: Bool {
+        var path = self
+        // Every item of a folder is checked, and reading the bytes through `utf8` takes ten times as long.
+        return path.withUTF8 { bytes in
+            guard bytes.first == UInt8(ascii: "/") else { return false }
+            var length = 0, dots = 0
+            for byte in bytes.dropFirst() {
+                if byte == UInt8(ascii: "/") {
+                    if length == dots, length < 3 { return false }
+                    (length, dots) = (0, 0)
+                } else {
+                    length += 1
+                    if byte == UInt8(ascii: ".") { dots += 1 }
+                }
             }
+            return length != dots || length > 2
         }
-        return length != dots || length > 2
     }
 }
 

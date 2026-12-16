@@ -154,27 +154,12 @@ struct VolumeTests {
     /// Real mounted filesystems, not a forced copy/delete branch. Images and mounts are disposable.
     private func withVolume(_ filesystem: String, perform: (URL, URL) throws -> Void) async throws {
         let fm = FileManager()
-        let root = fm.temporaryDirectory.appendingPathComponent("FolderaVolume-\(UUID())")
-        try fm.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: root) }
+        let directory = try TestDirectory(), root = directory.url
         let image = root.appendingPathComponent("disk.dmg")
         let mount = root.appendingPathComponent("mounted")
         func hdiutil(_ arguments: [String]) async throws {
             // Disk tools wait for AppKit's volume callbacks; let the main actor process them.
-            try await Task.detached {
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
-                process.arguments = arguments
-                let output = Pipe()
-                process.standardOutput = output
-                process.standardError = output
-                try process.run()
-                let message = output.fileHandleForReading.readDataToEndOfFile()
-                process.waitUntilExit()
-                guard process.terminationStatus == 0 else {
-                    throw NSError(domain: "FolderaVolumeTests", code: Int(process.terminationStatus), userInfo: [NSLocalizedDescriptionKey: String(decoding: message, as: UTF8.self)])
-                }
-            }.value
+            _ = try await Task.detached { try runTool("/usr/bin/hdiutil", arguments) }.value
         }
         try await hdiutil(["create", "-size", "32m", "-fs", filesystem, "-volname", "FOLDERATEST", image.path])
         // FAT has no owners: with ownership on, files belong to the console user, and CI runners

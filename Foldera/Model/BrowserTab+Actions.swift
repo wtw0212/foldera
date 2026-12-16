@@ -160,13 +160,6 @@ extension BrowserTab {
         set { UserDefaults.standard.set(newValue, forKey: "extract.openWhenDone") }
     }
 
-    /// The checkbox for `opensExtractedFolder`, for an Extract dialog's accessory view.
-    static func openWhenDoneCheckbox() -> NSButton {
-        let checkbox = NSButton(checkboxWithTitle: L10n.text("Open the extracted folder when done"), target: nil, action: nil)
-        checkbox.state = opensExtractedFolder ? .on : .off
-        return checkbox
-    }
-
     var selectedArchives: [URL] { isRemote || isRecent || isInsideArchive ? [] : selectedItems.map(\.url).filter(Archives.isArchive) }
 
     /// Extracts the selected archives: into this folder, or each into a folder named after it.
@@ -201,62 +194,57 @@ extension BrowserTab {
                     guard let added else { break }
                     created += added
                 } catch {
-                    if let partial = error as? FileChange.Failure { created += partial.remaining.createdURLs }
-                    if ((error as? FileChange.Failure)?.cause ?? error) is CopyEngine.Cancelled { break }
+                    created += (error as? FileChange.Failure)?.remaining.createdURLs ?? []
+                    if error.isCancellation { break }
                     failure = failure ?? Archives.Failure(message: "“\(archive.lastPathComponent)”: \(error.localizedDescription)")
                 }
             }
+            finishArchiveJob(name: "Extract", created: created, error: failure)
             // Only an Extract to a chosen folder opens the result, when asked to; the others may finish
             // after the user moved on.
-            if case .folder(_, let ownFolder, opens: true) = destination {
-                finishArchiveJob(name: "Extract", created: created, error: failure)
-                revealExtracted(created, insideNewFolder: ownFolder)
-            } else {
-                finishArchiveJob(name: "Extract", created: created, error: failure)
-            }
+            if case .folder(_, let ownFolder, opens: true) = destination { revealExtracted(created, insideNewFolder: ownFolder) }
         }
     }
 
     /// The command bar's Extract: asks where to put the selected archives, starting in their folder,
     /// and by default gives each a new folder named after it.
-    func extractSelectionChoosingDestination() {
-        extractChoosingDestination(selectedArchives)
-    }
-
     func extractChoosingDestination(_ archives: [URL]) {
         guard let first = archives.first else { return }
-        let panel = NSOpenPanel()
-        panel.title = L10n.text("Extract")
-        panel.message = archives.count == 1
+        let message = archives.count == 1
             ? L10n.format("Choose where to extract “%@”.", first.lastPathComponent)
             : L10n.format("Choose where to extract %lld archives.", archives.count)
+        let ownFolder = NSButton(checkboxWithTitle: archives.count == 1
+            ? L10n.format("Extract into a new folder “%@”", Archives.baseName(of: first))
+            : L10n.text("Extract each into a new folder named after it"), target: nil, action: nil)
+        ownFolder.state = .on
+        guard let folder = Self.chooseExtractionFolder(message: message, startingIn: first.deletingLastPathComponent(), option: ownFolder) else { return }
+        extract(archives, .folder(folder, ownFolder: ownFolder.state == .on, opens: Self.opensExtractedFolder))
+    }
+
+    /// Asks where to extract, with `option` and the checkbox for `opensExtractedFolder` below the list. Nil when cancelled.
+    static func chooseExtractionFolder(message: String, startingIn folder: URL, option: NSButton? = nil) -> URL? {
+        let panel = NSOpenPanel()
+        panel.title = L10n.text("Extract")
+        panel.message = message
         panel.prompt = L10n.text("Extract")
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
         panel.allowsMultipleSelection = false
-        panel.directoryURL = first.deletingLastPathComponent()
-        let ownFolder = NSButton(checkboxWithTitle: archives.count == 1
-            ? L10n.format("Extract into a new folder “%@”", Archives.baseName(of: first))
-            : L10n.text("Extract each into a new folder named after it"), target: nil, action: nil)
-        ownFolder.state = .on
-        let opens = Self.openWhenDoneCheckbox()
-        panel.accessoryView = Self.checkboxStack([ownFolder, opens])
+        panel.directoryURL = folder
+        let opens = NSButton(checkboxWithTitle: L10n.text("Open the extracted folder when done"), target: nil, action: nil)
+        opens.state = opensExtractedFolder ? .on : .off
+        let options = NSStackView(views: [option, opens].compactMap(\.self))
+        options.orientation = .vertical
+        options.alignment = .leading
+        options.spacing = 6
+        options.edgeInsets = NSEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
+        options.frame.size = options.fittingSize
+        panel.accessoryView = options
         panel.isAccessoryViewDisclosed = true
-        guard panel.runModal() == .OK, let folder = panel.url else { return }
-        Self.opensExtractedFolder = opens.state == .on
-        extract(archives, .folder(folder, ownFolder: ownFolder.state == .on, opens: opens.state == .on))
-    }
-
-    /// Checkboxes stacked for an open panel's accessory view.
-    static func checkboxStack(_ checkboxes: [NSButton]) -> NSView {
-        let stack = NSStackView(views: checkboxes)
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 6
-        stack.edgeInsets = NSEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
-        stack.frame.size = stack.fittingSize
-        return stack
+        guard panel.runModal() == .OK, let chosen = panel.url else { return nil }
+        opensExtractedFolder = opens.state == .on
+        return chosen
     }
 
     /// Like Explorer's "Show extracted files when complete": a single new folder named after the archive
@@ -285,13 +273,11 @@ extension BrowserTab {
 
     /// Finder-style Compress: "<name>.zip" (or .7z) for one item, "Archive.zip" for several.
     func compressSelection(_ format: Archives.Format = .zip) {
+        guard canCompressSelection else { return }
         let items = selectedItems.map(\.url)
-        let fallback = url
-        guard canCompressSelection,
-              let folder = Archives.archiveURL(for: items, format: format, fallbackFolder: fallback)?.deletingLastPathComponent() else { return }
-        compress(items, into: folder) { progress in
-            try Archives.compress(items, format: format, fallbackFolder: fallback, progress: progress)
-        }
+        // With the extension here: a selected "a.zip" becomes "a.zip.zip", while typing that name in the sheet means just that.
+        compress(items, options: Archives.Options(format: format), named: "\(Archives.defaultName(for: items)).\(format.fileExtension)",
+                 in: Archives.folder(for: items, fallback: url))
     }
 
     /// "Compress to…": asks for the archive's name, place, format, level and password.
@@ -303,32 +289,24 @@ extension BrowserTab {
     /// Compresses `items` into "<name>.<ext>" in `folder`, keeping both if that name is taken.
     func compress(_ items: [URL], options: Archives.Options, named name: String, in folder: URL) {
         guard !items.isEmpty else { return }
-        compress(items, into: folder) { progress in
-            try Archives.compress(items, options: options, named: name, in: folder, progress: progress)
-        }
-    }
-
-    /// Runs a compression as a tracked transfer. `body` returns the published archive.
-    private func compress(_ items: [URL], into folder: URL, body: @escaping @Sendable (TransferProgress) throws -> URL) {
         let transfer = FileTransfer(kind: .compress, itemCount: items.count, source: items[0].deletingLastPathComponent(), destination: folder)
         Task {
             do {
                 let archive = try await FileTransfers.shared.track(transfer, preparing: { progress in
                     try items.reduce(0) { try $0 + CopyEngine.size(of: $1, progress: progress) }
-                }, body)
-                finishArchiveJob(name: "Compress", created: [archive], error: nil)
-            } catch is CopyEngine.Cancelled {
-                finishArchiveJob(name: "Compress", created: [], error: nil)
-            } catch let failure as FileChange.Failure {
-                finishArchiveJob(name: "Compress", created: failure.remaining.createdURLs.filter(FileOperations.exists), error: failure)
+                }) { progress in
+                    try Archives.compress(items, options: options, named: name, in: folder, progress: progress)
+                }
+                finishArchiveJob(name: "Compress", created: [archive])
             } catch {
-                finishArchiveJob(name: "Compress", created: [], error: error)
+                finishArchiveJob(name: "Compress", error: error)
             }
         }
     }
 
-    /// Records undo and selects what was created.
-    func finishArchiveJob(name: String, created: [URL], error: Error?) {
+    /// Records undo and selects what was created, also before a failure.
+    func finishArchiveJob(name: String, created: [URL] = [], error: Error? = nil) {
+        let created = created + ((error as? FileChange.Failure)?.remaining.createdURLs.filter(FileOperations.exists) ?? [])
         if !created.isEmpty {
             FileUndo.shared.record(.created(created), name: name)
             // Select only results in this folder; extracting elsewhere keeps the current selection.
@@ -338,7 +316,7 @@ extension BrowserTab {
                 reload()
             }
         }
-        if let error, !(((error as? FileChange.Failure)?.cause ?? error) is CopyEngine.Cancelled) { Self.present(error) }
+        if let error, !error.isCancellation { Self.present(error) }
     }
 
     /// Asks for an archive's password; `action` names the button. Nil when cancelled.
@@ -380,8 +358,7 @@ extension BrowserTab {
 
     /// Opens the Finder "Get Info" window, the closest macOS equivalent of Explorer's Properties.
     func showProperties() {
-        if isRemote { return remoteShowProperties() }
-        if isInsideArchive { return archiveShowProperties() }
+        if isRemote || isInsideArchive { return showSummary() }
         guard !isPage, hasSelection || !isRecent else { return }
         let targets = (hasSelection ? selectedItems.map(\.url) : [url]).filter(\.isFileURL)
         guard !targets.isEmpty else { return }
@@ -397,6 +374,34 @@ extension BrowserTab {
         } catch {
             Self.present(error)
         }
+    }
+
+    /// A summary alert: items on a server or inside an archive have no Get Info window.
+    private func showSummary() {
+        let location = url.archiveLocation?.displayPath ?? url.remoteEndpoint.map { "\($0.displayName):\(url.remotePath)" } ?? url.absoluteString
+        let items = selectedItems
+        let alert = NSAlert()
+        if items.isEmpty {
+            alert.messageText = title
+            alert.informativeText = L10n.format("Location: %@", location)
+        } else if items.count == 1 {
+            alert.messageText = items[0].name
+            alert.informativeText = Self.details(of: items[0], location: location)
+        } else {
+            alert.messageText = L10n.format("items.selected", items.count)
+            let bytes = items.compactMap(\.size).reduce(0, +)
+            alert.informativeText = L10n.format("Size: %@", ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
+        }
+        alert.runModal()
+    }
+
+    static func details(of item: FileItem, location: String) -> String {
+        var lines = [L10n.format("Location: %@", location), L10n.format("Type: %@", item.localizedKind)]
+        if let size = item.size { lines.append(L10n.format("Size: %@", ByteCountFormatter.string(fromByteCount: size, countStyle: .file))) }
+        if let date = item.dateModified {
+            lines.append(L10n.format("Modified: %@", date.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened).locale(L10n.locale))))
+        }
+        return lines.joined(separator: "\n")
     }
 
     // MARK: Recent
@@ -427,14 +432,6 @@ extension BrowserTab {
     func selectAll() { selection = Set(visibleItems.map(\.url)) }
     func selectNone() { selection = [] }
     func invertSelection() { selection = Set(visibleItems.map(\.url)).subtracting(selection) }
-
-    func setSort(_ field: SortField) {
-        if sort.field == field {
-            sort.ascending.toggle()
-        } else {
-            sort = SortOrder(field: field, ascending: field == .name || field == .kind)
-        }
-    }
 
     // MARK: Helpers
 

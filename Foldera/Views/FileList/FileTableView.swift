@@ -101,10 +101,26 @@ enum FileKeys {
     }
 }
 
-final class FileTableView: NSTableView {
+final class FileTableView: NSTableView, FileItemsView {
     weak var commands: FileViewCommands?
-    /// Called when the list takes keyboard focus (used to track the active pane).
     var onFocus: (() -> Void)?
+
+    var selectedRows: [Int] { Array(selectedRowIndexes) }
+
+    func reload(mode: ViewMode, selecting rows: IndexSet) { reloadData() }
+
+    func show(_ rows: IndexSet) {
+        guard selectedRowIndexes != rows else { return }
+        selectRowIndexes(rows, byExtendingSelection: false)
+        if let first = rows.first { scrollRowToVisible(first) }
+    }
+
+    func nameEditor(row: Int) -> (label: NSTextField, setEditing: (Bool) -> Void)? {
+        scrollRowToVisible(row)
+        let column = column(withIdentifier: NSUserInterfaceItemIdentifier(FileColumn.name.rawValue))
+        guard column >= 0, let cell = view(atColumn: column, row: row, makeIfNecessary: true) as? NameCellView else { return nil }
+        return (cell.label, cell.setEditing)
+    }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()

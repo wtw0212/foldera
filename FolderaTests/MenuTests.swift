@@ -148,4 +148,20 @@ struct MenuTests {
         #expect(empty.items.count == 1 && !empty.items[0].isEnabled)
         #expect(SubfolderMenu.make(for: BrowserTab.thisMacURL, tab: tab).items.count == VolumeMonitor.shared.volumes.count)
     }
+
+    /// Every chevron's menu shows the way to the folder on screen, not only the last one, also from inside an archive there.
+    @Test func breadcrumbMenusHighlightEveryFolderOnTheWay() throws {
+        let directory = try TestDirectory()
+        let shown = try directory.folder("One/Two/Three")
+        for sibling in ["On", "One/Tw", "One/Two/Thre"] { try directory.folder(sibling) }
+        func highlighted(in folder: URL, from location: URL) -> [String] {
+            SubfolderMenu.make(for: folder, tab: BrowserTab(url: location)).items.filter { $0.attributedTitle != nil }.map(\.title)
+        }
+        for location in [shown, ArchiveLocation(archive: shown.appendingPathComponent("Notes.zip")).url] {
+            #expect(highlighted(in: directory.url, from: location) == ["One"])
+            #expect(highlighted(in: directory.path("One"), from: location) == ["Two"])
+            #expect(highlighted(in: directory.path("One/Two"), from: location) == ["Three"])
+            #expect(highlighted(in: shown, from: location).isEmpty)
+        }
+    }
 }

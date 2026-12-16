@@ -31,16 +31,17 @@ private final class TestHost<Content: View> {
 @Suite(.serialized)
 @MainActor
 struct HostedViewTests {
+    private func content(_ tab: BrowserTab, background: @escaping (URL) -> Void = { _ in }) -> FileViewContent {
+        FileViewContent(tab: tab, items: tab.visibleItems, selection: tab.selection, showExtensions: true, cutURLs: [],
+            renameRequest: tab.renameRequest, focusToken: tab.focusListToken, openInNewTab: { _ in }, openInBackgroundTab: background)
+    }
+
     private func grid(_ tab: BrowserTab, mode: ViewMode, background: @escaping (URL) -> Void = { _ in }) -> FileGridView {
-        FileGridView(tab: tab, mode: mode, items: tab.visibleItems, selection: tab.selection,
-            showExtensions: true, cutURLs: [], renameRequest: tab.renameRequest, focusToken: tab.focusListToken,
-            openInNewTab: { _ in }, openInBackgroundTab: background)
+        FileGridView(content: content(tab, background: background), mode: mode)
     }
 
     private func list(_ tab: BrowserTab, search: Bool = false) -> FileListView {
-        FileListView(tab: tab, items: tab.visibleItems, selection: tab.selection, sort: tab.sort,
-            showExtensions: true, rowHeight: 30, cutURLs: [], renameRequest: tab.renameRequest,
-            focusToken: tab.focusListToken, isSearchResults: search, openInNewTab: { _ in }, openInBackgroundTab: { _ in })
+        FileListView(content: content(tab), sort: tab.sort, rowHeight: 30, isSearchResults: search)
     }
 
     @Test func iconViewsCreateItemsSyncSelectionAndNavigateFolders() async throws {
@@ -69,9 +70,9 @@ struct HostedViewTests {
         coordinator.openInBackgroundTab(index: folderIndex)
         #expect(background == folder)
         #expect(coordinator.contextMenu(forRow: -1) != nil && coordinator.contextMenu(forRow: index) != nil)
-        coordinator.open(at: coordinator.items.count)
+        coordinator.open(row: coordinator.items.count)
         #expect(tab.url == directory.url)
-        coordinator.open(at: folderIndex)
+        coordinator.open(row: folderIndex)
         #expect(tab.url == folder)
         collection.selectionIndexPaths = []
         coordinator.collectionView(collection, didDeselectItemsAt: [])
@@ -146,7 +147,7 @@ struct HostedViewTests {
         }
         // A new view takes the focus a moment later, which would end the edit.
         try await eventually { host.window.firstResponder is FileTableView || host.window.firstResponder is FileCollectionView }
-        if icons { (host.descendants(FileCollectionView.self).first?.delegate as? FileGridView.Coordinator)?.beginEditing(at: 0) }
+        if icons { (host.descendants(FileCollectionView.self).first?.delegate as? FileGridView.Coordinator)?.beginEditing(row: 0) }
         else { (host.descendants(FileTableView.self).first?.delegate as? FileListView.Coordinator)?.beginEditing(row: 0) }
         #expect(host.window.firstResponder is NSText, "editing the first name")
         try FileManager.default.removeItem(at: a)
@@ -179,7 +180,7 @@ struct HostedViewTests {
                 : (host.descendants(FileTableView.self).first?.delegate as? FileListView.Coordinator)?.items.count
         }
         try await eventually { shown() == 1 && (host.window.firstResponder is FileTableView || host.window.firstResponder is FileCollectionView) }
-        if icons { (host.descendants(FileCollectionView.self).first?.delegate as? FileGridView.Coordinator)?.beginEditing(at: 0) }
+        if icons { (host.descendants(FileCollectionView.self).first?.delegate as? FileGridView.Coordinator)?.beginEditing(row: 0) }
         else { (host.descendants(FileTableView.self).first?.delegate as? FileListView.Coordinator)?.beginEditing(row: 0) }
         let editor = try #require(host.window.firstResponder as? NSText)
         editor.string = "renamed.txt"

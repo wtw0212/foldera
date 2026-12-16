@@ -24,7 +24,7 @@ struct CompressSheet: View {
         _name = State(initialValue: name ?? Archives.defaultName(for: items))
         _password = State(initialValue: password)
         _confirmation = State(initialValue: confirmation)
-        _folder = State(initialValue: Archives.archiveURL(for: items, fallbackFolder: fallbackFolder)?.deletingLastPathComponent() ?? fallbackFolder)
+        _folder = State(initialValue: Archives.folder(for: items, fallback: fallbackFolder))
     }
 
     /// Without the bundled 7-Zip only Finder-style zips can be made.

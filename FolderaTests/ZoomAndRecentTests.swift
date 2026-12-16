@@ -162,9 +162,9 @@ struct RecentItemsTests {
         try await eventually { tab.items.count == 4 }
         #expect(tab.isRecent && !tab.isPage && !tab.acceptsItems && tab.parentURL == nil && tab.title == L10n.text("Recent"))
         #expect(tab.visibleItems.map(\.name) == ["Newer", "app.log", "report.txt", "Older"], "newest first, folders not grouped")
-        tab.setSort(.name) // like clicking the Name column
+        tab.sort = SortOrder(field: .name, ascending: false) // like clicking the Name column
         #expect(tab.visibleItems.map(\.name) == ["Older", "Newer", "report.txt", "app.log"], "choosing a sort leaves recency order")
-        tab.setSort(.name)
+        tab.sort.ascending = true
         #expect(tab.visibleItems.map(\.name) == ["Newer", "Older", "app.log", "report.txt"])
         tab.searchText = "re"
         try await eventually { tab.visibleItems.map(\.name) == ["report.txt"] }

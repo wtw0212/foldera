@@ -66,9 +66,9 @@ struct BrowserTabTests {
         let a = try directory.folder("a"), b = try directory.folder("b"), c = try directory.folder("c")
         let tab = BrowserTab(url: directory.url)
         [a, b, c].forEach(tab.navigate)
-        tab.jump(toHistory: a, back: true)
+        tab.jump(steps: 2, back: true)
         #expect(tab.url == a && tab.backHistory == [directory.url] && tab.forwardHistory == [b, c])
-        tab.jump(toHistory: c, back: false)
+        tab.jump(steps: 2, back: false)
         #expect(tab.url == c && tab.backHistory == [b, a, directory.url] && !tab.canGoForward)
     }
 
@@ -168,7 +168,6 @@ struct BrowserTabTests {
         try await Task.sleep(for: .seconds(1)) // let the events for creating these pass
         var changes: [Bool] = []
         let watcher = DirectoryWatcher(directory: folder) { changes.append($0) }
-        defer { watcher.stop() }
         try directory.file("Café 文件/inner/deep.txt")
         try await Task.sleep(for: .seconds(1))
         #expect(changes.isEmpty, "only a recursive search wants these")

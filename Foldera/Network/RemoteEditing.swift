@@ -172,7 +172,7 @@ final class RemoteEditing {
 
     private func download(_ remote: URL, endpoint: RemoteEndpoint) async throws -> URL {
         let name = RemotePath.name(of: remote.remotePath)
-        guard Self.validName(name) else { throw FileOperations.OperationError.invalidName(name) }
+        guard name.isItemName else { throw FileOperations.OperationError.invalidName(name) }
         try prepareFolder()
         let directory = folder.appendingPathComponent(UUID().uuidString)
         let files = directory.appendingPathComponent("files", isDirectory: true)
@@ -322,7 +322,7 @@ final class RemoteEditing {
             let files = directory.appendingPathComponent("files", isDirectory: true)
             guard Version(of: metadata) != nil, Self.isDirectory(files),
                   let data = try? Data(contentsOf: metadata), let record = try? JSONDecoder().decode(Record.self, from: data),
-                  Self.validName(record.name), let endpoint = record.remote.remoteEndpoint else { continue }
+                  record.name.isItemName, let endpoint = record.remote.remoteEndpoint else { continue }
             let local = files.appendingPathComponent(record.name)
             if record.closed, let version = Version(of: local), version == record.uploadedVersion {
                 try? fm.removeItem(at: directory)
@@ -330,10 +330,6 @@ final class RemoteEditing {
                 sessions.append(Session(remote: endpoint.url(path: record.remote.remotePath), local: local, uploadedVersion: record.uploadedVersion, isRecovered: true))
             }
         }
-    }
-
-    private static func validName(_ name: String) -> Bool {
-        !name.isEmpty && name != "." && name != ".." && !name.contains("/") && !name.contains("\0")
     }
 
     private static func isDirectory(_ url: URL) -> Bool {

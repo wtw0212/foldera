@@ -36,9 +36,7 @@ struct RemoteTransfers {
             let jobs = try await plan(kind, sources, into: directory)
             guard !jobs.isEmpty else { return TransferResult() }
             return await execute(kind, jobs, from: sources[0], into: directory)
-        } catch is CopyEngine.Cancelled {
-            return TransferResult(error: CopyEngine.Cancelled())
-        } catch is CancellationError {
+        } catch where error.isCancellation || error is CancellationError {
             return TransferResult(error: CopyEngine.Cancelled())
         } catch {
             BrowserTab.present(error)
@@ -52,7 +50,7 @@ struct RemoteTransfers {
         var jobs: [Job] = []
         // As in FileTransfers: the same name from several folders.
         var reserved: Set<String> = []
-        var listings: [URL: [String: RemoteEntry]] = [:]
+        var listings: [URL: [URL: RemoteEntry]] = [:]
         let taken = try await inParallel(sources) { try await exists(Self.child(directory, Self.name(of: $0))) }
         for (source, isTaken) in zip(sources, taken) {
             let name = Self.name(of: source)
@@ -70,16 +68,14 @@ struct RemoteTransfers {
                     directoryLink = try isDirectoryLink(source)
                 }
                 if directoryLink {
-                    if kind == .move {
-                        throw RemoteError.failed(L10n.format("Foldera can’t move the linked folder “%@” between file systems.", name))
-                    }
+                    if kind == .move { throw Self.linkedFolderError(name) }
                     continue
                 }
             }
             var job = Job(source: source, sourceEntry: entry, destination: Self.child(directory, name))
             if sameFolder {
                 job.destination = try await uniqueURL(named: name, in: directory, copySuffix: true, reserved: reserved)
-            } else if reserved.contains(name.lowercased()) {
+            } else if reserved.contains(FileOperations.nameKey(name)) {
                 job.destination = try await uniqueURL(named: name, in: directory, copySuffix: false, reserved: reserved)
             } else if isTaken {
                 switch resolver.resolve(name: name, remaining: sources.count) {
@@ -89,7 +85,7 @@ struct RemoteTransfers {
                 case .cancel: throw CopyEngine.Cancelled()
                 }
             }
-            reserved.insert(Self.name(of: job.destination).lowercased())
+            reserved.insert(FileOperations.nameKey(Self.name(of: job.destination)))
             jobs.append(job)
         }
         return jobs
@@ -98,17 +94,17 @@ struct RemoteTransfers {
     private func execute(_ kind: FileTransfer.Kind, _ jobs: [Job], from first: URL, into directory: URL) async -> TransferResult {
         let transfer = FileTransfer(kind: kind, itemCount: jobs.count, source: Self.parent(of: first), destination: directory)
         transfer.isPreparing = true
-        transfers.begin(transfer)
-        defer { transfers.end(transfer) }
-        let progress = transfer.progress
-        let ticker = Task {
-            while !Task.isCancelled {
-                transfer.refresh()
-                try? await Task.sleep(for: .milliseconds(100))
-            }
+        let result = await transfers.showing(transfer) { await carryOut(jobs, kind, as: transfer) }
+        // Server folders aren't watched: tell tabs showing the destination (and a move's sources) to reload.
+        let changed = Set([directory] + (kind == .move ? jobs.map { Self.parent(of: $0.source) } : []))
+        for folder in changed where folder.isRemote {
+            NotificationCenter.default.post(name: .remoteFolderChanged, object: nil, userInfo: ["url": folder])
         }
-        defer { ticker.cancel() }
+        return result
+    }
 
+    private func carryOut(_ jobs: [Job], _ kind: FileTransfer.Kind, as transfer: FileTransfer) async -> TransferResult {
+        let progress = transfer.progress
         var result = TransferResult()
         do {
             var total: Int64 = 0
@@ -126,17 +122,11 @@ struct RemoteTransfers {
                     if outcome.isMoved { result.completedSources.append(job.source) }
                 }
                 let errors = outcomes.compactMap(\.error)
-                if let error = errors.first(where: { !($0 is CopyEngine.Cancelled) }) ?? errors.first { throw error }
+                if let error = errors.first(where: { !$0.isCancellation }) ?? errors.first { throw error }
             }
         } catch {
             result.error = error
-            if !(error is CopyEngine.Cancelled) { BrowserTab.present(error) }
-        }
-        transfer.refresh()
-        // Server folders aren't watched: tell tabs showing the destination (and a move's sources) to reload.
-        let changed = Set([directory] + (kind == .move ? jobs.map { Self.parent(of: $0.source) } : []))
-        for folder in changed where folder.isRemote {
-            NotificationCenter.default.post(name: .remoteFolderChanged, object: nil, userInfo: ["url": folder])
+            if !error.isCancellation { BrowserTab.present(error) }
         }
         return result
     }
@@ -170,7 +160,10 @@ struct RemoteTransfers {
                     try await copy(job, to: staging, counter: counter, moving: kind == .move)
                     try await commit(staging, to: job.destination, replacing: job.replace, isStaging: true)
                 } catch {
-                    if staging.isRemote { await discard(staging) }
+                    if let endpoint = staging.remoteEndpoint {
+                        // Best effort: the transfer's own error is what matters.
+                        try? await connections.discardTemporaryDirectory(RemotePath.parent(of: staging.remotePath), on: endpoint)
+                    }
                     throw error
                 }
             }
@@ -197,12 +190,11 @@ struct RemoteTransfers {
         guard replacing, FileOperations.exists(destination) else {
             return try FileManager.default.moveItem(at: item, to: destination)
         }
-        var trashed: NSURL?
-        try FileManager.default.trashItem(at: destination, resultingItemURL: &trashed)
+        let trashed = try FileOperations.moveToTrash(destination)
         do {
             try FileManager.default.moveItem(at: item, to: destination)
         } catch {
-            if let trashed { try? FileManager.default.moveItem(at: trashed as URL, to: destination) }
+            if let trashed { try? FileManager.default.moveItem(at: trashed, to: destination) }
             throw error
         }
     }
@@ -240,9 +232,7 @@ struct RemoteTransfers {
         var folders: [(source: URL, path: String)] = [], files: [(source: URL, path: String)] = []
         func add(_ source: URL, _ path: String) throws {
             if try isDirectoryLink(source) {
-                if moving {
-                    throw RemoteError.failed(L10n.format("Foldera can’t move the linked folder “%@” between file systems.", Self.name(of: source)))
-                }
+                if moving { throw Self.linkedFolderError(Self.name(of: source)) }
                 return // Linked folders aren't followed, so a link loop can't upload forever.
             }
             if try source.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true {
@@ -271,34 +261,30 @@ struct RemoteTransfers {
 
     private func download(_ job: Job, to destination: URL, counter: ByteCounter, moving: Bool) async throws {
         let endpoint = try Self.endpoint(job.source)
-        guard let entry = job.sourceEntry else {
-            throw RemoteError.notFound(Self.name(of: job.source))
-        }
-        try await download(entry, from: endpoint, to: destination, counter: counter, moving: moving)
-    }
-
-    private func download(_ entry: RemoteEntry, from endpoint: RemoteEndpoint, to destination: URL, counter: ByteCounter, moving: Bool) async throws {
-        if entry.isSymlink && entry.isDirectory {
-            if moving {
-                throw RemoteError.failed(L10n.format("Foldera can’t move the linked folder “%@” between file systems.", entry.name))
-            }
-            return
-        }
+        guard let entry = job.sourceEntry else { throw RemoteError.notFound(Self.name(of: job.source)) }
         var files = [(path: entry.path, local: destination)]
         if entry.isDirectory {
             files = []
-            var folders = [entry.path: destination]
-            for (folder, items) in try await connections.read(endpoint, { try await $0.levels(of: entry) }).joined() {
-                guard let local = folders[folder.path] else { continue }
+            let tellsCaseApart = try destination.deletingLastPathComponent()
+                .resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames == true
+            var folders = [destination] // in the order `levels` lists them
+            for (index, level) in try await connections.read(endpoint, { try await $0.levels(of: entry) }).joined().enumerated() {
+                let local = folders[index]
                 try FileManager.default.createDirectory(at: local, withIntermediateDirectories: false)
-                for item in items {
-                    let target = local.appendingPathComponent(item.name)
+                // The server can hold names this disk takes for the same one, such as "a.txt" and "A.txt": keep both.
+                var seen: Set<String> = [], reserved = Set(level.items.map { FileOperations.nameKey($0.name) })
+                for item in level.items {
+                    var target = local.appendingPathComponent(item.name)
+                    if !seen.insert(tellsCaseApart ? item.name : FileOperations.nameKey(item.name)).inserted {
+                        target = FileOperations.uniqueURL(named: item.name, in: local, reserved: reserved)
+                        reserved.insert(FileOperations.nameKey(target.lastPathComponent))
+                    }
                     if item.isRealDirectory {
-                        folders[item.path] = target
+                        folders.append(target)
                     } else if !item.isDirectory {
                         files.append((item.path, target))
                     } else if moving {
-                        throw RemoteError.failed(L10n.format("Foldera can’t move the linked folder “%@” between file systems.", item.name))
+                        throw Self.linkedFolderError(item.name)
                     }
                 }
             }
@@ -310,8 +296,12 @@ struct RemoteTransfers {
 
     // MARK: Local and remote helpers
 
+    private static func linkedFolderError(_ name: String) -> RemoteError {
+        .failed(L10n.format("Foldera can’t move the linked folder “%@” between file systems.", name))
+    }
+
     /// One parent snapshot per server and folder, shared by planning, sizing and the initial download.
-    private func sourceEntry(_ url: URL, listings: inout [URL: [String: RemoteEntry]]) async throws -> RemoteEntry {
+    private func sourceEntry(_ url: URL, listings: inout [URL: [URL: RemoteEntry]]) async throws -> RemoteEntry {
         let endpoint = try Self.endpoint(url)
         let entry: RemoteEntry?
         if url.remotePath == "/" {
@@ -320,9 +310,9 @@ struct RemoteTransfers {
             let parent = Self.parent(of: url)
             if listings[parent] == nil {
                 let children = try await connections.read(endpoint) { try await $0.list(parent.remotePath) }
-                listings[parent] = Dictionary(children.map { ($0.path, $0) }, uniquingKeysWith: { _, last in last })
+                listings[parent] = Dictionary(children.map { (endpoint.url(path: $0.path), $0) }, uniquingKeysWith: { _, last in last })
             }
-            entry = listings[parent]?[url.remotePath]
+            entry = listings[parent]?[url]
         }
         guard let entry else { throw RemoteError.notFound(Self.name(of: url)) }
         return entry
@@ -351,15 +341,6 @@ struct RemoteTransfers {
         let endpoint = try Self.endpoint(destination)
         let directory = try await connections.reserveTemporaryDirectory(beside: destination.remotePath, suffix: "part", on: endpoint)
         return endpoint.url(path: RemotePath.join(directory, "payload"))
-    }
-
-    /// Deletes a staging copy (never to the Trash). Best effort: the transfer's own error is what matters.
-    private func discard(_ url: URL) async {
-        if url.isRemote {
-            try? await connections.discardTemporaryDirectory(RemotePath.parent(of: url.remotePath), on: Self.endpoint(url))
-        } else {
-            try? FileManager.default.removeItem(at: url)
-        }
     }
 
     /// Server items are deleted for good; local ones go to the Trash.

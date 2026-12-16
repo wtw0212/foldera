@@ -35,8 +35,6 @@ final class SFTPHostKeys {
 
     func trust(_ key: String, for endpoint: RemoteEndpoint) { keys[endpoint.hostKeyID] = key }
 
-    func forget(_ endpoint: RemoteEndpoint) { keys[endpoint.hostKeyID] = nil }
-
     func check(_ key: String, for endpoint: RemoteEndpoint) -> Check {
         guard let known = trustedKey(for: endpoint) else { return .unknown(fingerprint: Self.fingerprint(of: key)) }
         return known == key ? .trusted : .changed(fingerprint: Self.fingerprint(of: key))

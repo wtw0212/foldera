@@ -158,7 +158,7 @@ struct FolderDropTarget: ViewModifier {
             .onDrop(of: [.fileURL, .remoteItem], isTargeted: Binding(get: { isTargeted }, set: { isTargeted = $0 && Self.acceptsDrops(folder) })) { _ in
                 // The drag pasteboard can be read synchronously, and carries server items too.
                 guard Self.acceptsDrops(folder) else { return false }
-                return FileDrop.perform(FileDrop.fileURLs(from: NSPasteboard(name: .drag)), into: folder)
+                return FileDrop.perform(ItemPasteboard.urls(from: NSPasteboard(name: .drag)), into: folder)
             }
     }
 }

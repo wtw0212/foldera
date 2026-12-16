@@ -117,50 +117,37 @@ final class FileUndo {
 
     /// Performs the inverse of `change` and returns the change that inverse made.
     static func revert(_ change: FileChange, fileManager fm: FileManager = .default) throws -> FileChange {
-        switch change {
-        case .created(let urls):
-            if urls.count > 1 { return try revertSteps(urls.map { .created([$0]) }, fileManager: fm) }
-            var pairs: [(original: URL, trashed: URL)] = []
-            for url in urls where FileOperations.exists(url) {
-                var trashed: NSURL?
-                try fm.trashItem(at: url, resultingItemURL: &trashed)
-                if let trashed { pairs.append((url, trashed as URL)) }
-            }
-            return .trashed(pairs)
-        case .trashed(let pairs):
-            if pairs.count > 1 { return try revertSteps(pairs.reversed().map { .trashed([$0]) }, fileManager: fm) }
-            var restored: [URL] = []
-            for pair in pairs.reversed() {
-                do {
-                    try FileOperations.moveItem(pair.trashed, to: pair.original, fileManager: fm)
-                } catch let failure as FileChange.Failure {
-                    // Remove a surviving copy before retrying the restore; keep the Trash receipt.
-                    throw inverseMoveFailure(failure, source: pair.trashed, change: change)
-                }
-                restored.append(pair.original)
-            }
-            return .created(restored)
-        case .renamed(let from, let to):
+        func moveBack(_ item: URL, to original: URL) throws {
             do {
-                try FileOperations.moveItem(to, to: from, fileManager: fm)
+                try FileOperations.moveItem(item, to: original, fileManager: fm)
             } catch let failure as FileChange.Failure {
-                throw inverseMoveFailure(failure, source: to, change: change)
+                if case .moveCleanupPending = failure.remaining {
+                    // The item may be partly removed. Keep the complete copy, and let the next Undo remove what remains.
+                    throw FileChange.Failure(cause: failure.cause, remaining: .created([item]), inverse: failure.remaining)
+                }
+                // Remove a surviving copy before trying again.
+                throw FileChange.Failure(cause: failure.cause, remaining: .composite([change, failure.remaining]))
             }
+        }
+        switch change {
+        case .created(let urls) where urls.count != 1:
+            return try revertSteps(urls.map { .created([$0]) }, fileManager: fm)
+        case .trashed(let pairs) where pairs.count != 1:
+            return try revertSteps(pairs.reversed().map { .trashed([$0]) }, fileManager: fm)
+        case .moved(let pairs) where pairs.count != 1:
+            return try revertSteps(pairs.reversed().map { .moved([$0]) }, fileManager: fm)
+        case .created(let urls):
+            guard FileOperations.exists(urls[0]), let trashed = try FileOperations.moveToTrash(urls[0], fileManager: fm) else { return .trashed([]) }
+            return .trashed([(urls[0], trashed)])
+        case .trashed(let pairs):
+            try moveBack(pairs[0].trashed, to: pairs[0].original)
+            return .created([pairs[0].original])
+        case .renamed(let from, let to):
+            try moveBack(to, to: from)
             return .renamed(from: to, to: from)
         case .moved(let pairs):
-            if pairs.count > 1 { return try revertSteps(pairs.reversed().map { .moved([$0]) }, fileManager: fm) }
-            var back: [(from: URL, to: URL)] = []
-            for pair in pairs.reversed() {
-                do {
-                    try FileOperations.moveItem(pair.to, to: pair.from, fileManager: fm)
-                } catch let failure as FileChange.Failure {
-                    // The source may be partially removed. Keep the complete inverse copy,
-                    // and let the next Undo remove what remains at the old location.
-                    throw inverseMoveFailure(failure, source: pair.to, change: change)
-                }
-                back.append((pair.to, pair.from))
-            }
-            return .moved(back)
+            try moveBack(pairs[0].to, to: pairs[0].from)
+            return .moved([(pairs[0].to, pairs[0].from)])
         case .moveCleanupPending(let source, let completeCopy):
             guard FileOperations.exists(completeCopy) else {
                 throw CocoaError(.fileReadNoSuchFile, userInfo: [NSFilePathErrorKey: completeCopy.path])
@@ -187,13 +174,6 @@ final class FileUndo {
         case .composite(let changes):
             return try revertSteps(Array(changes.reversed()), fileManager: fm)
         }
-    }
-
-    private static func inverseMoveFailure(_ failure: FileChange.Failure, source: URL, change: FileChange) -> FileChange.Failure {
-        if case .moveCleanupPending = failure.remaining {
-            return FileChange.Failure(cause: failure.cause, remaining: .created([source]), inverse: failure.remaining)
-        }
-        return FileChange.Failure(cause: failure.cause, remaining: .composite([change, failure.remaining]))
     }
 
     /// Steps are in undo order; pending composite changes must retain the opposite order.

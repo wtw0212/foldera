@@ -35,10 +35,12 @@ final class BrowserTab: Identifiable {
     static let networkURL = URL(string: "foldera:network")!
     /// Every recently opened folder and file, newest first.
     static let recentURL = URL(string: "foldera:recent")!
+    /// What the address bar calls these pages, and takes for them, in every language.
+    static let pageNames = [thisMacURL: "This Mac", networkURL: "Network", recentURL: "Recent"]
 
     let id = UUID()
     private(set) var url: URL
-    private(set) var items: [FileItem] = []
+    private(set) var items: [FileItem] = [] { didSet { itemsVersion += 1 } }
     private(set) var isLoading = false
     private var lastLoadError: NSError?
     var loadError: String? { lastLoadError.map(Self.describe) }
@@ -66,7 +68,7 @@ final class BrowserTab: Identifiable {
     var searchScope: FileSearch.Scope = .subfolders { didSet { if searchScope != oldValue { scheduleSearch() } } }
     var searchFilters = FileSearch.Filters() { didSet { if searchFilters != oldValue { scheduleSearch() } } }
     /// Matches from the recursive search while the search box has text.
-    private(set) var searchResults: [FileItem] = []
+    private(set) var searchResults: [FileItem] = [] { didSet { itemsVersion += 1 } }
     private(set) var isSearching = false
     /// Set to start inline rename of an item once it appears in the list.
     var renameRequest: RenameRequest?
@@ -90,25 +92,20 @@ final class BrowserTab: Identifiable {
     @ObservationIgnored private var visibleCache: (key: VisibleKey, items: [FileItem])?
     /// Each item's row in `visibleCache`, built when first needed.
     @ObservationIgnored private var visibleRows: [URL: Int]?
+    /// Changes with `items` and `searchResults`, so `visibleCache` can tell without comparing them.
     private var itemsVersion = 0
     @ObservationIgnored private var searchTask: Task<Void, Never>?
     @ObservationIgnored private var searchRefreshTask: Task<Void, Never>?
     let settings: AppSettings
 
-    /// Reloads when a transfer changes the server folder shown here (servers aren't watched).
-    @ObservationIgnored nonisolated(unsafe) private var remoteChangeObserver: NSObjectProtocol?
-    /// Leaves a server's folders for the Network page when the user disconnects from it.
-    @ObservationIgnored nonisolated(unsafe) private var disconnectObserver: NSObjectProtocol?
-    @ObservationIgnored nonisolated(unsafe) private var hiddenFilesObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
 
     deinit {
         // A search would otherwise walk the rest of its tree for a tab that's gone.
         searchTask?.cancel()
         loadTask?.cancel()
         if let archiveListing { ArchiveCatalog.shared.keep(archiveListing) }
-        if let remoteChangeObserver { NotificationCenter.default.removeObserver(remoteChangeObserver) }
-        if let disconnectObserver { NotificationCenter.default.removeObserver(disconnectObserver) }
-        if let hiddenFilesObserver { NotificationCenter.default.removeObserver(hiddenFilesObserver) }
+        observers.forEach(NotificationCenter.default.removeObserver)
     }
 
     init(url: URL, settings: AppSettings = .shared) {
@@ -121,31 +118,33 @@ final class BrowserTab: Identifiable {
         self.columns = details.columns
         if url.isRemote || url.isInArchive || url == Self.recentURL { searchScope = .folder }
         load(selecting: [])
-        remoteChangeObserver = NotificationCenter.default.addObserver(forName: .remoteFolderChanged, object: nil, queue: .main) { [weak self] note in
+        // Servers aren't watched, so a transfer says which server folder it changed.
+        observe(.remoteFolderChanged) { tab, note in
             let changed = note.userInfo?["url"] as? URL
-            MainActor.assumeIsolated {
-                guard let self, self.isRemote, changed?.normalizedFileURL == self.url else { return }
-                self.reload()
+            if tab.isRemote, changed?.normalizedFileURL == tab.url { tab.reload() }
+        }
+        observe(.remoteServerDisconnected) { tab, note in
+            if let endpoint = note.userInfo?["endpoint"] as? RemoteEndpoint, tab.url.remoteEndpoint == endpoint {
+                tab.navigate(to: Self.networkURL)
             }
         }
-        disconnectObserver = NotificationCenter.default.addObserver(forName: .remoteServerDisconnected, object: nil, queue: .main) { [weak self] note in
-            let endpoint = note.userInfo?["endpoint"] as? RemoteEndpoint
-            MainActor.assumeIsolated {
-                guard let self, let endpoint, self.url.remoteEndpoint == endpoint else { return }
-                self.navigate(to: Self.networkURL)
+        observe(.hiddenFilesChanged) { tab, note in
+            guard note.object as? AppSettings === tab.settings else { return }
+            if tab.isSearchActive {
+                tab.scheduleSearch()
+            } else if !tab.selection.isEmpty {
+                tab.selection.formIntersection(tab.visibleItems.map(\.url)) // commands never act on items out of sight
             }
         }
-        hiddenFilesObserver = NotificationCenter.default.addObserver(forName: .hiddenFilesChanged, object: nil, queue: .main) { [weak self] note in
-            let changed = note.object as? AppSettings
+    }
+
+    private func observe(_ name: Notification.Name, _ handle: @escaping @MainActor (BrowserTab, Notification) -> Void) {
+        observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+            nonisolated(unsafe) let note = note // delivered on the main queue
             MainActor.assumeIsolated {
-                guard let self, changed === self.settings else { return }
-                if self.isSearchActive {
-                    self.scheduleSearch()
-                } else if !self.selection.isEmpty {
-                    self.selection.formIntersection(self.visibleItems.map(\.url)) // commands never act on items out of sight
-                }
+                if let self { handle(self, note) }
             }
-        }
+        })
     }
 
     // MARK: Derived state
@@ -165,6 +164,7 @@ final class BrowserTab: Identifiable {
     /// A real folder: new items, paste and drops can go here (not This Mac, Network, Recent or inside an archive).
     var acceptsItems: Bool { !isPage && !isRecent && !isInsideArchive }
     var isRemote: Bool { url.isRemote }
+    private var isLocalFolder: Bool { acceptsItems && !isRemote }
     /// A folder inside an archive: read-only, browsed without extracting it.
     var isInsideArchive: Bool { url.isInArchive }
     var canGoUp: Bool { parentURL != nil }
@@ -185,7 +185,7 @@ final class BrowserTab: Identifiable {
     var forwardHistory: [URL] { forwardStack.reversed() }
 
     var isSearchActive: Bool { !searchText.trimmingCharacters(in: .whitespaces).isEmpty || !searchFilters.isEmpty }
-    var canSearchRecursively: Bool { !isPage && !isRemote && !isRecent && !isInsideArchive }
+    var canSearchRecursively: Bool { isLocalFolder }
     var searchReachedLimit: Bool { canSearchRecursively && searchResults.count >= FileSearch.maxResults }
 
     var selectedItems: [FileItem] {
@@ -281,28 +281,21 @@ final class BrowserTab: Identifiable {
         move(to: previous, selecting: [Self.itemURL(for: url)])
     }
 
-    func goForward() {
-        guard let next = forwardStack.popLast() else { return }
-        backStack.append(url)
-        move(to: next, selecting: [])
-    }
+    func goForward() { jump(steps: 1, back: false) }
 
-    /// Jumps to an entry from the back/forward history menus.
-    func jump(toHistory target: URL, back: Bool) {
+    /// Goes several folders back or forward at once, from the history menus. The same folder can be in them twice.
+    func jump(steps: Int, back: Bool) {
+        let history = back ? backHistory : forwardHistory
+        guard history.indices.contains(steps - 1) else { return }
+        let passed = [url] + history.prefix(steps - 1)
         if back {
-            while let previous = backStack.popLast() {
-                forwardStack.append(url)
-                url = previous
-                if previous == target { break }
-            }
+            backStack.removeLast(steps)
+            forwardStack += passed
         } else {
-            while let next = forwardStack.popLast() {
-                backStack.append(url)
-                url = next
-                if next == target { break }
-            }
+            forwardStack.removeLast(steps)
+            backStack += passed
         }
-        move(to: url, selecting: [])
+        move(to: history[steps - 1], selecting: [])
     }
 
     func goUp() {
@@ -362,8 +355,7 @@ final class BrowserTab: Identifiable {
         guard isSearchActive, !isPage else {
             searchTask = nil
             isSearching = false
-            if !searchResults.isEmpty { searchResults = [] }
-            itemsVersion += 1
+            searchResults = []
             if !isLoading { selection.formIntersection(Set(items.map(\.url))) }
             return
         }
@@ -372,7 +364,6 @@ final class BrowserTab: Identifiable {
             // filter the listing instead.
             let matcher = FileSearch.Matcher(query)
             searchResults = items.filter { (settings.showHiddenFiles || !$0.isHidden) && matcher.matches($0.name) && searchFilters.matches($0) }
-            itemsVersion += 1
             isSearching = false
             if !isLoading { selection.formIntersection(Set(searchResults.map(\.url))) }
             return
@@ -393,18 +384,15 @@ final class BrowserTab: Identifiable {
                 found += batch
                 if !quiet {
                     self.searchResults = found
-                    self.itemsVersion += 1
                 }
             }
             guard let self, !Task.isCancelled else { return }
             if quiet {
                 guard found != self.searchResults else { return }
                 self.searchResults = found
-                self.itemsVersion += 1
             }
             if found.isEmpty, !quiet {
                 self.searchResults = []
-                self.itemsVersion += 1
             }
             self.isSearching = false
             self.selection.formIntersection(Set(found.map(\.url)))
@@ -445,7 +433,6 @@ final class BrowserTab: Identifiable {
         }
         selection = []
         items = []
-        itemsVersion += 1
         visibleCache = nil
         visibleRows = nil
         load(selecting: selecting)
@@ -455,39 +442,29 @@ final class BrowserTab: Identifiable {
     private func load(selecting: Set<URL>, quiet: Bool = false) {
         selectAfterLoad = selecting
         let target = url
+        loadTask?.cancel()
         if !target.isInArchive { archiveListing = nil }
         if target != watcherURL {
             refreshTask?.cancel()
             refreshTask = nil
+            watcher = nil
+            watcherURL = nil
+            // Servers can't be watched, and archive listings are read-only; Refresh reloads them.
+            if isLocalFolder {
+                watcher = DirectoryWatcher(directory: target) { [weak self] direct in
+                    if direct { self?.folderChanged() } else { self?.searchTreeChanged() }
+                }
+                watcher?.includesDescendants = isSearchActive && searchScope == .subfolders
+                watcherURL = target
+            }
         }
         if isPage {
             // Not a folder: ThisMacView and NetworkView show their own content.
-            loadTask?.cancel()
-            watcher = nil
-            watcherURL = nil
             lastLoadError = nil
             isLoading = false
             return
         }
-        if isRecent {
-            loadTask?.cancel()
-            watcher = nil
-            watcherURL = nil
-            apply(Self.recentItems(settings.recents))
-            return
-        }
-        if target.isRemote || target.isInArchive {
-            // Servers can't be watched, and archive listings are read-only; Refresh reloads them.
-            watcher = nil
-            watcherURL = nil
-        } else if watcher == nil || watcherURL != target {
-            watcher = DirectoryWatcher(directory: target) { [weak self] direct in
-                if direct { self?.folderChanged() } else { self?.searchTreeChanged() }
-            }
-            watcher?.includesDescendants = isSearchActive && searchScope == .subfolders
-            watcherURL = target
-        }
-        loadTask?.cancel()
+        if isRecent { return apply(Self.recentItems(settings.recents)) }
         if !quiet { isLoading = true }
         let started = ContinuousClock.now
         loadTask = Task { [weak self] in
@@ -512,7 +489,6 @@ final class BrowserTab: Identifiable {
             } catch {
                 guard let self, !Task.isCancelled, self.url == target else { return }
                 self.items = []
-                self.itemsVersion += 1
                 self.lastLoadError = error as NSError
                 self.isLoading = false
             }
@@ -529,7 +505,6 @@ final class BrowserTab: Identifiable {
         isLoading = false
         if loaded != items {
             items = loaded
-            itemsVersion += 1
         }
         let wanted = selectAfterLoad.isEmpty ? selection : selectAfterLoad
         let present = wanted.isEmpty ? [] : Set(loaded.map(\.url))
@@ -551,11 +526,11 @@ final class BrowserTab: Identifiable {
 
     /// What the address field shows when editing: a path, "This Mac", "Network" or an sftp:// address.
     static func editableAddress(of url: URL) -> String {
-        if url == thisMacURL { return "This Mac" }
-        if url == networkURL { return "Network" }
-        if url == recentURL { return "Recent" }
+        if let page = pageNames[url] { return page }
         if let endpoint = url.remoteEndpoint {
-            return "sftp://\(endpoint.displayName)\(url.remotePath)"
+            let address = "sftp://\(endpoint.displayName)\(url.remotePath)"
+            // A name like "C#" or "100%25" would mean another one when typed, so then it's shown percent-encoded.
+            return URL(string: address)?.normalizedFileURL == url.normalizedFileURL ? address : url.absoluteString
         }
         if let location = url.archiveLocation { return location.displayPath }
         return url.path
@@ -563,9 +538,7 @@ final class BrowserTab: Identifiable {
 
     /// Address-bar labels keep the filesystem's names, independent of the interface language.
     static func pathName(of url: URL) -> String {
-        if url == thisMacURL { return "This Mac" }
-        if url == networkURL { return "Network" }
-        if url == recentURL { return "Recent" }
+        if let page = pageNames[url] { return page }
         if url.isRemote { return RemoteDirectory.name(of: url) }
         if let location = url.archiveLocation { return location.name }
         if url.path == "/" {
@@ -575,18 +548,13 @@ final class BrowserTab: Identifiable {
     }
 
     static func displayName(of url: URL) -> String {
-        if url == thisMacURL { return L10n.text("This Mac") }
-        if url == networkURL { return L10n.text("Network") }
-        if url == recentURL { return L10n.text("Recent") }
+        if let page = pageNames[url] { return L10n.text(page) }
         if url.isRemote { return RemoteDirectory.name(of: url) }
         if let location = url.archiveLocation { return location.name }
         if url.path == "/" {
             return (try? url.resourceValues(forKeys: [.volumeLocalizedNameKey]).volumeLocalizedName) ?? "Macintosh HD"
         }
-        if let standard = (StandardLocations.pinned + [StandardLocations.home]).first(where: { $0.url.normalizedFileURL == url.normalizedFileURL }) {
-            return standard.title
-        }
-        return FileManager.default.displayName(atPath: url.path)
+        return StandardLocations.at(url)?.title ?? FileManager.default.displayName(atPath: url.path)
     }
 
     private static func compare<T: Comparable>(_ a: T, _ b: T) -> ComparisonResult {

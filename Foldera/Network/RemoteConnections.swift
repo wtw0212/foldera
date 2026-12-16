@@ -104,6 +104,16 @@ final class RemoteConnections {
     /// not have happened (a folder created but not acknowledged), so the error is reported instead, and
     /// the next operation reconnects.
     func perform<T>(_ endpoint: RemoteEndpoint, _ body: (any RemoteFileSystem) async throws -> T) async throws -> T {
+        try await run(endpoint, repeats: false, body)
+    }
+
+    /// Runs a read (listing, details, download), reconnecting and trying once more if the connection had
+    /// silently dropped. Only for work that changes nothing on the server.
+    func read<T>(_ endpoint: RemoteEndpoint, _ body: (any RemoteFileSystem) async throws -> T) async throws -> T {
+        try await run(endpoint, repeats: true, body)
+    }
+
+    private func run<T>(_ endpoint: RemoteEndpoint, repeats: Bool, _ body: (any RemoteFileSystem) async throws -> T) async throws -> T {
         let generation = generations[endpoint, default: 0]
         let system = try await fileSystem(for: endpoint)
         do {
@@ -112,24 +122,9 @@ final class RemoteConnections {
             let live = await system.isConnected
             try checkGeneration(generation, for: endpoint)
             if !live { drop(endpoint, matching: system) }
-            throw error
+            if live || !repeats { throw error }
         }
-    }
-
-    /// Runs a read (listing, details, download), reconnecting and trying once more if the connection had
-    /// silently dropped. Only for work that changes nothing on the server.
-    func read<T>(_ endpoint: RemoteEndpoint, _ body: (any RemoteFileSystem) async throws -> T) async throws -> T {
-        let generation = generations[endpoint, default: 0]
-        let system = try await fileSystem(for: endpoint)
-        do {
-            return try await body(system)
-        } catch {
-            let live = await system.isConnected
-            try checkGeneration(generation, for: endpoint)
-            guard !live else { throw error }
-            drop(endpoint, matching: system)
-            return try await body(try await fileSystem(for: endpoint))
-        }
+        return try await body(try await fileSystem(for: endpoint))
     }
 
     /// Closes the connection. Tabs showing the server leave it, so a click there doesn't sign in again.

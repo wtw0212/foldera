@@ -3,15 +3,12 @@ import Testing
 @testable import Foldera
 
 struct FileSearchTests {
-    private let root: URL
+    private let directory: TestDirectory
+    private var root: URL { directory.url }
 
     init() throws {
-        root = FileManager.default.temporaryDirectory.appendingPathComponent("FolderaSearch-\(UUID().uuidString)")
-        let nested = root.appendingPathComponent("a/b/c")
-        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
-        for path in ["top report.pdf", "a/notes.txt", "a/b/c/deep Report.pdf", "a/.hidden report.pdf"] {
-            FileManager.default.createFile(atPath: root.appendingPathComponent(path).path, contents: Data())
-        }
+        directory = try TestDirectory()
+        for path in ["top report.pdf", "a/notes.txt", "a/b/c/deep Report.pdf", "a/.hidden report.pdf"] { try directory.file(path) }
     }
 
     private func names(_ query: String, hidden: Bool = false) async -> Set<String> {

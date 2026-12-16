@@ -54,17 +54,64 @@ struct RandomizedTests {
         }
     }
 
+    /// Names that confuse text comparison: Swift sees "/" and an accent after it as one character, and both spellings of "é" as equal.
+    private static let oddNames = ["a", "b c", "...", ".x", "é", "e\u{301}", "\u{301}x", "\u{301}"]
+
+    private func isSame(_ a: String, _ b: String) -> Bool { a.utf8.elementsEqual(b.utf8) }
+
     @Test(arguments: 0..<200)
     func remotePathsStayInsideTheirFolder(seed: Int) {
         var random = Random(seed)
-        let parts = ["a", "b c", ".", "..", "", "...", ".x", "é"]
-        let path = "/" + (0..<Int.random(in: 0...8, using: &random)).map { _ in random.pick(parts) }.joined(separator: "/")
+        let path = "/" + (0..<Int.random(in: 0...8, using: &random)).map { _ in random.pick(Self.oddNames + [".", "..", ""]) }.joined(separator: "/")
         let normal = RemotePath.normalize(path)
-        #expect(normal.hasPrefix("/") && RemotePath.normalize(normal) == normal)
-        #expect(!normal.split(separator: "/").contains { $0 == ".." || $0 == "." } && (normal == "/" || !normal.hasSuffix("/")))
-        let name = random.pick(["a", "b c", "...", ".x", "é"])
+        #expect(normal.utf8.first == UInt8(ascii: "/") && isSame(RemotePath.normalize(normal), normal))
+        let parts = normal.utf8.split(separator: UInt8(ascii: "/"), omittingEmptySubsequences: false).dropFirst().map { String($0)! }
+        #expect(normal == "/" || !parts.contains { ["", ".", ".."].contains($0) }, "\(path)")
+        let name = random.pick(Self.oddNames)
         let child = RemotePath.join(normal, name)
-        #expect(RemotePath.parent(of: child) == normal && RemotePath.name(of: child) == name && RemotePath.isWithin(child, normal))
+        #expect(isSame(RemotePath.parent(of: child), normal) && isSame(RemotePath.name(of: child), name) && RemotePath.isWithin(child, normal), "\(child)")
+        #expect(!RemotePath.isWithin(normal, child) && !RemotePath.isWithin(child + "x", child))
+    }
+
+    /// A saved site can hold any text as its host, and a server any name. The address bar shows both, and takes what it shows.
+    @Test(arguments: 0..<200)
+    func serverAddressesCanBeTypedBack(seed: Int) throws {
+        var random = Random(seed)
+        let host = random.pick(["::1", "2001:db8::1", "fe80::1%en0", "my nas", "a/b", "host:22", "x?y#z", "100%", "a@b", "nas.local", "nas_1"])
+        let user = random.pick(["me", "joe@example.com", "a b", "a:b", "ü", "50%25"])
+        let endpoint = RemoteEndpoint(host: host, port: random.pick([22, 2222]), username: user)
+        let path = "/" + (0..<Int.random(in: 0...4, using: &random)).map { _ in random.pick(Self.oddNames + ["C#", "what?", "100%", "100%25", "a;b&c", "x y"]) }.joined(separator: "/")
+        let url = endpoint.url(path: path)
+        #expect(url.remoteEndpoint == endpoint && isSame(url.remotePath, path) && url.normalizedFileURL == url)
+        #expect(RemoteEndpoint(host: "[\(host)]", port: endpoint.port, username: user) == endpoint)
+        let address = BrowserTab.editableAddress(of: url)
+        #expect(URL(string: address)?.normalizedFileURL == url, "\(address)")
+    }
+
+    /// Whatever a server calls an item, it's either refused or stays directly in its folder.
+    @Test(arguments: 0..<200)
+    func serverNamesNeverLeaveTheirFolder(seed: Int) {
+        var random = Random(seed)
+        let name = (0..<Int.random(in: 0...5, using: &random)).map { _ in random.pick([".", "..", "/", "\0", "a", "\u{301}"]) }.joined()
+        guard name.isItemName else { return }
+        let child = RemotePath.join("/home/me", name)
+        #expect(child.utf8.filter { $0 == UInt8(ascii: "/") }.count == 3 && isSame(RemotePath.name(of: child), name), "\(Array(name.utf8))")
+    }
+
+    @Test(arguments: 0..<200)
+    func archivePathsKeepTheirPartsAndNeverClimbOut(seed: Int) {
+        var random = Random(seed)
+        let parts = (0..<Int.random(in: 0...6, using: &random)).map { _ in random.chance(5) ? ".." : random.pick(Self.oddNames + [".", ""]) }
+        let kept = parts.filter { $0 != "." && !$0.isEmpty }
+        guard let path = ArchiveEntry.cleanPath(parts.joined(separator: "/")) else {
+            #expect(kept.isEmpty || kept.contains(".."))
+            return
+        }
+        #expect(isSame(path, kept.joined(separator: "/")) && !kept.contains(".."))
+        #expect(isSame(path.lastPathPart, kept.last!) && isSame(path.parentPath, kept.dropLast().joined(separator: "/")))
+        let location = ArchiveLocation(archive: URL(fileURLWithPath: "/a.zip"), path: path)
+        #expect(location.ancestors.count == kept.count + 1 && location.ancestors.last == location)
+        #expect(location.url.archiveLocation.map { isSame($0.path, path) } == true)
     }
 
     @Test(arguments: 0..<60)
@@ -84,6 +131,46 @@ struct RandomizedTests {
         #expect(ArchiveCatalog().unpackedSize(of: [], in: archive) == Int64(files.values.reduce(0) { $0 + $1.utf8.count }))
     }
 
+    /// Links are stored as links, whatever makes the archive. Only relative ones come back the same: 7-Zip makes absolute ones
+    /// point into the folder it extracts to, so that an archive can't reach the rest of the disk.
+    @Test(arguments: 0..<40)
+    func compressedItemsExtractToTheSameItems(seed: Int) throws {
+        var random = Random(seed)
+        let source = try TestDirectory(), outside = try TestDirectory()
+        try makeTree(in: source, &random)
+        for path in try snapshot(source.url).keys.sorted() where random.chance(30) {
+            let target = random.chance(20) ? "missing" : path.lastPathPart
+            try FileManager.default.createSymbolicLink(atPath: source.path(path + " link").path, withDestinationPath: target)
+        }
+        var options = Archives.Options(format: random.pick(Archives.Format.allCases), level: random.pick([.store, .fastest, .normal]))
+        if random.chance(40) { options.password = UUID().uuidString }
+        options.encryptNames = random.chance(50)
+        let items = try FileManager.default.contentsOfDirectory(at: source.url, includingPropertiesForKeys: nil)
+        let archive = try Archives.compress(items, options: options, named: "Archive", in: outside.url)
+        let extracted = try Archives.extractToFolder(archive, password: options.password)
+        #expect(try snapshot(extracted) == snapshot(source.url))
+    }
+
+    /// 7-Zip's errors contain the archive's path and the items' names, which must not pass for its own words about a password.
+    @Test(arguments: 0..<20)
+    func damagedArchivesNeverAskForAPassword(seed: Int) throws {
+        var random = Random(seed)
+        let words = ["Encrypted", "wrong password", "ERROR: Wrong password", "Cannot open encrypted archive. Wrong password?", "Data Error in encrypted file. Wrong password", "notes", "\n"]
+        func name() -> String { (0..<3).map { _ in random.pick(words) }.joined(separator: random.pick(["", " ", " : "])) }
+        let directory = try TestDirectory(), folder = try directory.folder(name())
+        let item = folder.appendingPathComponent(name() + ".txt")
+        try Data("some plain text".utf8).write(to: item)
+        let archive = try Archives.compress([item], options: Archives.Options(format: .zip, level: .store), named: name(), in: folder)
+        var data = try Data(contentsOf: archive)
+        data.replaceSubrange(try #require(data.range(of: Data("plain".utf8))), with: Data("XXXXX".utf8))
+        try data.write(to: archive)
+        let failure = #expect(throws: Archives.Failure.self) { try Archives.extractToFolder(archive) }
+        #expect(failure?.message.hasPrefix("ERROR: CRC Failed : ") == true)
+        try Data(repeating: 0x42, count: 512).write(to: archive)
+        #expect(throws: Archives.Failure.self) { try Archives.list(archive) }
+        #expect(throws: Archives.Failure.self) { try Archives.extractToFolder(archive) }
+    }
+
     /// Swaps, cycles, chains and changes of case: either a problem is reported, or every item gets exactly its new name.
     @Test(arguments: 0..<100)
     func bulkRenamesGiveEveryItemItsNameOrReportAProblem(seed: Int) throws {
@@ -93,7 +180,7 @@ struct RandomizedTests {
         for name in names { try directory.file(name, contents: name) }
         let chosen = Array(names.shuffled(using: &random).prefix(Int.random(in: 1...names.count, using: &random)))
         let newNames = random.chance(50) ? chosen.shuffled(using: &random)
-            : chosen.map { random.chance(60) ? random.pick(names + ["A.TXT", "d.txt", "new", "B.txt"]) : $0 }
+            : chosen.map { random.chance(60) ? random.pick(names + ["A.TXT", "d.txt", "new", "B.txt", "ß", "SS", "ss"]) : $0 }
         let items = chosen.map { BulkRename.Item(url: directory.path($0)) }
         let before = try snapshot(directory.url)
         guard BulkRename.problems(for: items, newNames: newNames).isEmpty else { return }
@@ -141,13 +228,52 @@ struct RandomizedTests {
         #expect(try snapshot(directory.url) == after)
     }
 
+    /// An archive made on Linux can hold names this disk takes for one: differing only in case, or in how "é" is spelled.
+    @Test(arguments: 0..<30)
+    func namesTheDiskTakesForOneAreAllExtracted(seed: Int) throws {
+        var random = Random(seed)
+        let directory = try TestDirectory()
+        let names = ["ж.txt", "Ж.txt", "AB.txt", "Ab.txt", "ab.txt", "other.txt", "é.txt", "e\u{301}.txt", "É.txt", "ß", "ss", "\u{301}x",
+                     "Icon\r", " a ", "*", "\"b\"", "-c", "@d"]
+            .shuffled(using: &random).prefix(Int.random(in: 1...18, using: &random))
+        let format = random.pick(["zip", "tar", "tar.gz"]), archive = directory.path("names.\(format)")
+        // The disk can't hold all these files, so tar takes their names, in octal, from a list.
+        var list = "#mtree\ndir type=dir mode=755\n"
+        for (index, name) in names.enumerated() {
+            try directory.file("\(index)", contents: "\(index)")
+            list += "dir/" + name.utf8.map { String(format: "\\%03o", $0) }.joined() + " type=file mode=644 contents=\(index)\n"
+        }
+        try directory.file("names.mtree", contents: list)
+        try runTool("/usr/bin/tar", ["-c", "-a", "-f", archive.path, "@names.mtree"], in: directory.url, environment: ["LC_ALL": "en_US.UTF-8"])
+
+        func contents(_ folder: URL) throws -> [String] { try snapshot(folder).values.filter { $0 != "folder" }.sorted() }
+        let all = names.indices.map(String.init).sorted()
+        #expect(try contents(Archives.extractToFolder(archive)) == all, "\(format) \(names)")
+
+        guard Archives.isBrowsable(archive) else { return }
+        let catalog = ArchiveCatalog()
+        let locations = try catalog.children(of: ArchiveLocation(archive: archive, path: "dir")).map { ArchiveLocation(archive: archive, path: $0.path) }
+        #expect(locations.count == names.count && catalog.unpackedSize(of: ["dir"], in: archive) == Int64(all.joined().count))
+        _ = try ArchiveDirectory.extractKeepingBoth([ArchiveLocation(archive: archive, path: "dir")], from: archive, into: directory.folder("folder"), catalog: catalog)
+        #expect(try contents(directory.path("folder")) == all)
+        _ = try ArchiveDirectory.extractKeepingBoth(locations, from: archive, into: directory.folder("chosen"), catalog: catalog)
+        #expect(try contents(directory.path("chosen")) == all)
+        // Each copy is the item it was asked for.
+        let copies = try ArchiveDirectory.extractToTemporaryFolder(locations.map(\.url), catalog: catalog)
+        defer { copies.forEach { try? FileManager.default.removeItem(at: $0) } }
+        for (copy, location) in zip(copies, locations) {
+            let index = names.firstIndex { isSame($0, location.name) }
+            #expect(try String(contentsOf: copy, encoding: .utf8) == index.map(String.init), "\(format) \(location.name)")
+        }
+    }
+
     /// Items with equal names (in any case) from several folders, copied or moved together: none is lost.
     @Test(arguments: 0..<40)
     func transfersKeepEveryItem(seed: Int) async throws {
         var random = Random(seed)
         let directory = try TestDirectory(), errors = ErrorCollector() // a failure would otherwise wait for a click on its alert
         let sources = try (0..<Int.random(in: 2...8, using: &random)).map {
-            try directory.file("from\($0)/" + random.pick(["r.pdf", "R.pdf", "r (2).pdf", "x"]), contents: "\($0)")
+            try directory.file("from\($0)/" + random.pick(["r.pdf", "R.pdf", "r (2).pdf", "x", "ß", "SS", "ς", "Σ", "é", "e\u{301}"]), contents: "\($0)")
         }
         let destination = try directory.folder("to"), kind = random.pick([FileTransfer.Kind.copy, .move])
         let result = await FileTransfers.shared.run(kind, sources, into: destination)
@@ -183,6 +309,59 @@ struct RandomizedTests {
         #expect(try snapshot(remote.url).isEmpty && snapshot(outside.url) == ["kept.txt": "kept"])
     }
 
+    /// A replacement on a server whose connection drops at any step, also while recovering, ends with the old item or the new
+    /// one in place, never neither, and nothing of it left behind.
+    @Test(arguments: 0..<120)
+    func replacementsSurviveDroppedConnections(seed: Int) async throws {
+        var random = Random(seed)
+        let local = try TestDirectory(), remote = try TestDirectory(), errors = ErrorCollector(), endpoint = uniqueEndpoint()
+        let target = try remote.file("data.txt", contents: "old"), server = FakeRemoteFileSystem()
+        let steps = ["list", "makeDirectory", "upload", "rename", "rename", "removeFile", "removeDirectory"]
+        var drops = (0..<Int.random(in: 1...3, using: &random)).map { _ in
+            (step: random.pick(steps), after: Int.random(in: 0...3, using: &random), applied: random.chance(50))
+        }
+        // A folder the server made without saying so might be someone else's, so it's left alone.
+        let mayLeaveFolder = drops.contains { $0.step == "makeDirectory" && $0.applied }
+        func dropLater() {
+            if let drop = drops.popLast() { server.simulateConnectionDrop(drop.step, afterCalls: drop.after, applied: drop.applied) }
+        }
+        let connections = RemoteConnections { _ in
+            defer { dropLater() }
+            return server.reconnect()
+        }
+        dropLater()
+        connections.install(server, for: endpoint)
+
+        var transfers = RemoteTransfers(transfers: .shared)
+        transfers.connections = connections
+        transfers.conflicts = { kind, destination in
+            let resolver = ConflictResolver(kind: kind, destination: destination)
+            resolver.ask = { _ in .alertFirstButtonReturn } // Replace
+            return resolver
+        }
+        let failed: Bool
+        let source: URL
+        switch Int.random(in: 0..<3, using: &random) {
+        case 0:
+            source = try local.file("data.txt", contents: "new")
+            failed = await transfers.run(.copy, [source], into: endpoint.url(path: remote.url.path)).error != nil
+        case 1:
+            source = try remote.file("other/data.txt", contents: "new")
+            failed = await transfers.run(.move, [endpoint.url(path: source.path)], into: endpoint.url(path: remote.url.path)).error != nil
+        default:
+            source = try local.file("data.txt", contents: "new")
+            failed = await (try? connections.upload(source, replacing: target.path, on: endpoint) { _ in }) == nil
+        }
+        // Later use of the server finishes what a drop left undone.
+        for _ in 0..<5 { _ = try? await connections.fileSystem(for: endpoint) }
+
+        let found = try String(contentsOf: target, encoding: .utf8)
+        #expect(found == "new" || failed && found == "old" && FileOperations.exists(source))
+        #expect(connections.journal.swaps.isEmpty && (failed || errors.errors.isEmpty))
+        let left = try snapshot(remote.url).filter { $0.key.contains(".foldera-") }
+        #expect(left.isEmpty || mayLeaveFolder && left.values.allSatisfy { $0 == "folder" }, "\(left)")
+    }
+
     /// Whatever is typed, sorted, hidden or selected, commands act only on items on screen, in the order shown.
     @Test(arguments: 0..<25)
     func selectionsAreAlwaysItemsOnScreen(seed: Int) async throws {
@@ -198,7 +377,7 @@ struct RandomizedTests {
             case 0: tab.selectAll()
             case 1: tab.invertSelection()
             case 2: settings.showHiddenFiles.toggle()
-            case 3: tab.setSort(random.pick([.name, .size, .kind, .dateModified]))
+            case 3: tab.sort = SortOrder(field: random.pick(SortField.allCases), ascending: random.chance(50))
             case 4: tab.selection = Set(tab.visibleItems.map(\.url).filter { _ in random.chance(50) })
             default:
                 try directory.file("new\(Int.random(in: 0..<3, using: &random)).txt")
@@ -211,5 +390,127 @@ struct RandomizedTests {
             #expect(shown.map(\.isNavigable) == shown.map(\.isNavigable).sorted { $0 && !$1 }, "folders first")
             #expect(settings.showHiddenFiles || !shown.contains(where: \.isHidden))
         }
+    }
+
+    /// Back, Forward and the history menus against a plain list of the folders visited, where the same folder comes up often.
+    @Test(arguments: 0..<60)
+    func historyIsAListWithAPositionInIt(seed: Int) throws {
+        var random = Random(seed)
+        let directory = try TestDirectory()
+        let folders = try ["a", "b", "c"].map { try directory.folder($0) }
+        let tab = BrowserTab(url: folders[0])
+        var visited = [folders[0]], position = 0
+        for _ in 0..<30 {
+            switch Int.random(in: 0..<5, using: &random) {
+            case 0, 1:
+                let folder = random.pick(folders)
+                tab.navigate(to: folder)
+                guard folder != visited[position] else { break }
+                visited = visited[...position] + [folder]
+                position += 1
+            case 2:
+                tab.goBack()
+                position = max(position - 1, 0)
+            case 3:
+                tab.goForward()
+                position = min(position + 1, visited.count - 1)
+            default:
+                let steps = Int.random(in: 0...4, using: &random), back = random.chance(50)
+                tab.jump(steps: steps, back: back)
+                let target = position + (back ? -steps : steps)
+                if visited.indices.contains(target) { position = target }
+            }
+            #expect(tab.url == visited[position])
+            #expect(tab.backHistory == visited[..<position].reversed() && tab.forwardHistory == Array(visited[(position + 1)...]))
+        }
+    }
+
+    /// The disk decides: two names are one item exactly when their keys are equal.
+    @Test(arguments: 0..<300)
+    func nameKeysAgreeWithTheDisk(seed: Int) throws {
+        var random = Random(seed)
+        let directory = try TestDirectory()
+        let letters = ["a", "A", "ß", "ẞ", "s", "S", "σ", "ς", "Σ", "ı", "I", "i", "İ", "ﬁ", "f", "é", "e\u{301}", "É", "µ", "μ", "K"]
+        let first = (0..<Int.random(in: 1...2, using: &random)).map { _ in random.pick(letters) }.joined()
+        // Often another spelling of the same name, as two unrelated ones are seldom equal.
+        let second = random.chance(30) ? random.pick(letters) : random.pick([
+            first.uppercased(), first.lowercased(), first.capitalized, first.decomposedStringWithCanonicalMapping,
+            first.precomposedStringWithCanonicalMapping, first.replacingOccurrences(of: "ß", with: "ss"),
+        ])
+        try directory.file(first)
+        let areOne = FileOperations.exists(directory.path(second))
+        #expect(FileOperations.uniqueURL(named: second, in: directory.url).lastPathComponent == second || areOne)
+        #expect((FileOperations.nameKey(first) == FileOperations.nameKey(second)) == areOne, "\(first) \(second)")
+        // Changing only the case is a rename, not a clash with itself.
+        if areOne { #expect(throws: Never.self) { try FileOperations.rename(directory.path(first), to: second) } }
+    }
+
+    /// Search results can hold a folder and things inside it; Delete and Move must reach all of them, however their paths are
+    /// spelled, and Undo bring all back.
+    @Test(arguments: 0..<40)
+    func itemsChosenWithTheirFolderAreDeletedAndMoved(seed: Int) async throws {
+        var random = Random(seed)
+        let directory = try TestDirectory(), destination = try TestDirectory(), outside = try TestDirectory(), errors = ErrorCollector()
+        try outside.file("kept.txt")
+        try makeTree(in: directory, &random, links: outside.url)
+        let before = try snapshot(directory.url)
+        let top = directory.url.path, spellings = [top, "/private" + top, top + "/../" + directory.url.lastPathComponent]
+        let chosen = before.keys.sorted().filter { _ in random.chance(60) }.shuffled(using: &random)
+            .map { URL(fileURLWithPath: random.pick(spellings) + "/" + $0) }
+        let undo = FileUndo()
+        if random.chance(50) {
+            undo.record(.trashed(try FileOperations.trash(chosen)), name: "Delete")
+        } else {
+            let result = await FileTransfers.shared.run(.move, chosen, into: destination.url)
+            #expect(result.error == nil && errors.errors.isEmpty)
+            #expect(Set(result.results.map(\.lastPathComponent)) == Set(chosen.map(\.lastPathComponent)))
+            undo.record(FileChange(result, kind: .move), name: "Move")
+        }
+        #expect(!chosen.contains(where: FileOperations.exists))
+        #expect(try snapshot(outside.url) == ["kept.txt": "payload"], "only the links to it were chosen")
+        #expect(undo.undo() == nil)
+        #expect(try snapshot(directory.url) == before && snapshot(destination.url).isEmpty)
+    }
+
+    /// Items only the server tells apart are each found, downloaded and deleted as themselves.
+    @Test(arguments: 0..<40)
+    func serverItemsAreToldApartByTheirBytes(seed: Int) async throws {
+        var random = Random(seed)
+        let disk = try TestDirectory(), local = try TestDirectory(), preferences = try TestPreferences(), errors = ErrorCollector()
+        let server = ByteExactServer(root: disk.url), endpoint = uniqueEndpoint()
+        RemoteConnections.shared.install(server, for: endpoint)
+        let names = ["a.txt", "A.txt", "a (2).txt", "é", "e\u{301}", "É", "\u{301}x", "ß", "ss"].shuffled(using: &random).prefix(Int.random(in: 1...9, using: &random))
+        try await server.makeDirectory("/top")
+        for (index, name) in names.enumerated() {
+            if random.chance(30) {
+                try await server.makeDirectory("/top/" + name)
+                try server.write("\(index)", to: "/top/" + name + "/inside")
+            } else {
+                try server.write("\(index)", to: "/top/" + name)
+            }
+        }
+        let entries = try await server.list("/top")
+        #expect(Set(entries.map { Array($0.name.utf8) }) == Set(names.map { Array($0.utf8) }))
+        for entry in entries {
+            #expect(try await server.unfollowedEntry(at: entry.path).map { isSame($0.path, entry.path) } == true, "\(entry.path)")
+        }
+
+        func files(_ folder: URL) throws -> [String] { try snapshot(folder).values.filter { $0 != "folder" }.sorted() }
+        let everything = names.indices.map(String.init).sorted(), transfers = RemoteTransfers(transfers: .shared)
+        _ = try await transfers.run(.copy, [endpoint.url(path: "/top")], into: local.folder("whole"))
+        #expect(try files(local.path("whole")) == everything, "\(names)")
+        _ = try await transfers.run(.copy, entries.map { endpoint.url(path: $0.path) }, into: local.folder("each"))
+        #expect(try files(local.path("each")) == everything, "\(names)")
+        #expect(errors.errors.isEmpty)
+
+        let tab = BrowserTab(url: endpoint.url(path: "/top"), settings: AppSettings(defaults: preferences.defaults))
+        try await eventually { !tab.isLoading }
+        let chosen = tab.visibleItems.filter { _ in random.chance(50) }
+        BrowserTab.confirmRemoteDelete = { _ in true }
+        defer { BrowserTab.confirmRemoteDelete = { _ in false } }
+        tab.selection = Set(chosen.map(\.url))
+        tab.trashSelection()
+        try await eventually { tab.visibleItems.count == names.count - chosen.count && !tab.isLoading }
+        #expect(Set(tab.visibleItems.map(\.url)).isDisjoint(with: chosen.map(\.url)))
     }
 }

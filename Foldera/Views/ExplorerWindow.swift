@@ -184,22 +184,9 @@ private struct FilePane: View {
                     onFocus: onFocus
                 )
             } else if tab.viewMode == .details {
-                detailsList(onFocus: onFocus)
+                FileListView(content: content(onFocus: onFocus), sort: tab.sort, rowHeight: settings.rowHeight, isSearchResults: tab.isSearchActive || tab.isRecent)
             } else {
-                FileGridView(
-                    tab: tab,
-                    mode: tab.viewMode,
-                    items: tab.visibleItems,
-                    selection: tab.selection,
-                    showExtensions: settings.showExtensions,
-                    cutURLs: clipboard.cutURLs,
-                    renameRequest: tab.renameRequest,
-                    focusToken: tab.focusListToken,
-                    openInNewTab: { model.newTab(url: $0) },
-                    openInBackgroundTab: { model.newTab(url: $0, activate: false) },
-                    onFocus: onFocus,
-                    takesFocus: takesFocus
-                )
+                FileGridView(content: content(onFocus: onFocus), mode: tab.viewMode)
             }
         }
         .overlay(alignment: .top) {
@@ -221,26 +208,21 @@ private struct FilePane: View {
         }
     }
 
-    private func detailsList(onFocus: @escaping () -> Void) -> some View {
-        FileListView(
+    private func content(onFocus: @escaping () -> Void) -> FileViewContent {
+        FileViewContent(
             tab: tab,
             items: tab.visibleItems,
             selection: tab.selection,
-            sort: tab.sort,
             showExtensions: settings.showExtensions,
-            rowHeight: settings.rowHeight,
             cutURLs: clipboard.cutURLs,
             renameRequest: tab.renameRequest,
             focusToken: tab.focusListToken,
-            isSearchResults: tab.isSearchActive || tab.isRecent,
             openInNewTab: { model.newTab(url: $0) },
             openInBackgroundTab: { model.newTab(url: $0, activate: false) },
             onFocus: onFocus,
-            takesFocus: takesFocus
+            takesFocus: !model.isDualPane || model.focusedPane == pane
         )
     }
-
-    private var takesFocus: Bool { !model.isDualPane || model.focusedPane == pane }
 
     private var emptyMessage: String? {
         guard !tab.isPage else { return nil }

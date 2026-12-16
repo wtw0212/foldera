@@ -183,7 +183,7 @@ struct RemoteBrowsingTests {
                 == "ssh -t -p 2222 -i '/k/id' -- 'me@h' 'cd '\\''/srv/it'\\''\\'\\'''\\''s'\\'' && exec \"$SHELL\" -l'")
         #expect(BrowserTab.sshCommand(for: RemoteEndpoint(host: "h", username: "me"), path: "/", site: nil).hasPrefix("ssh -t -- 'me@h'"))
         let item = FileItem(remote: RemoteEntry(path: "/srv/a.txt", isDirectory: false, isSymlink: false, size: 2048, modified: Date(), permissions: nil), endpoint: endpoint)
-        let details = BrowserTab.remoteDetails(item, location: endpoint.url(path: "/srv"))
+        let details = BrowserTab.details(of: item, location: "me@h:2222:/srv")
         #expect(details.contains("me@h:2222:/srv") && details.split(separator: "\n").count == 4)
         #expect(FileFormat.location(of: item.url) == "me@h:2222:/srv")
         #expect(FileIcons.icon(forPath: endpoint.root) === FileIcons.icon(forPath: BrowserTab.networkURL) || true)

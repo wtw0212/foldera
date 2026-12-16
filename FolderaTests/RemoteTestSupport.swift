@@ -184,6 +184,46 @@ nonisolated final class FakeRemoteFileSystem: RemoteFileSystem, @unchecked Senda
     }
 }
 
+/// Tells names apart by their bytes, as a Linux server does and the disk under `FakeRemoteFileSystem` doesn't: "a" isn't "A",
+/// and "é" has two spellings. Every other byte than a small letter or a digit is percent-encoded on the disk.
+nonisolated final class ByteExactServer: RemoteFileSystem {
+    private let disk = FakeRemoteFileSystem()
+    private let root: URL
+
+    init(root: URL) { self.root = root }
+
+    private func onDisk(_ path: String) -> String {
+        let plain = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789./")
+        return root.path + path.addingPercentEncoding(withAllowedCharacters: plain)!
+    }
+
+    func write(_ contents: String, to path: String) throws { try Data(contents.utf8).write(to: URL(fileURLWithPath: onDisk(path))) }
+
+    private func entry(_ entry: RemoteEntry, at path: String) -> RemoteEntry {
+        RemoteEntry(path: path, isDirectory: entry.isDirectory, isSymlink: entry.isSymlink, size: entry.size, modified: entry.modified, permissions: entry.permissions)
+    }
+
+    var isConnected: Bool { true }
+    func home() async throws -> String { "/" }
+    func list(_ path: String) async throws -> [RemoteEntry] {
+        try await disk.list(onDisk(path)).map { entry($0, at: RemotePath.join(path, $0.name.removingPercentEncoding!)) }
+    }
+    func entry(at path: String) async throws -> RemoteEntry? { try await disk.entry(at: onDisk(path)).map { entry($0, at: path) } }
+    func makeDirectory(_ path: String, permissions: UInt32?) async throws { try await disk.makeDirectory(onDisk(path), permissions: permissions) }
+    func createFile(_ path: String) async throws { try await disk.createFile(onDisk(path)) }
+    func rename(_ path: String, to newPath: String) async throws { try await disk.rename(onDisk(path), to: onDisk(newPath)) }
+    func setPermissions(_ permissions: UInt32, at path: String) async throws { try await disk.setPermissions(permissions, at: onDisk(path)) }
+    func removeFile(_ path: String) async throws { try await disk.removeFile(onDisk(path)) }
+    func removeDirectory(_ path: String) async throws { try await disk.removeDirectory(onDisk(path)) }
+    func download(_ path: String, to local: URL, written: @Sendable (Int) throws -> Void) async throws {
+        try await disk.download(onDisk(path), to: local, written: written)
+    }
+    func upload(_ local: URL, to path: String, written: @Sendable (Int) throws -> Void) async throws {
+        try await disk.upload(local, to: onDisk(path), written: written)
+    }
+    func close() async {}
+}
+
 final class MemorySecrets: SecretStore {
     private(set) var values: [String: String] = [:]
     func secret(for account: String) -> String? { values[account] }

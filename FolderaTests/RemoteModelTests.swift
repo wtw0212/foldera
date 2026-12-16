@@ -12,27 +12,13 @@ struct RemoteURLTests {
         #expect(url.isRemote && url.remotePath == "/srv/data/x y" && url.remoteEndpoint == endpoint)
         let standard = RemoteEndpoint(host: "h", username: "u")
         #expect(standard.root.absoluteString == "sftp://u@h/" && standard.displayName == "u@h")
+        #expect(RemoteEndpoint(host: "::1", port: 2222, username: "me").displayName == "me@[::1]:2222")
         #expect(try #require(URL(string: "SFTP://u@h")).remoteEndpoint == standard)
         #expect(URL(string: "sftp://h/x")?.remoteEndpoint == nil, "a user name is required")
         #expect(URL(string: "smb://u@h/x")?.remoteEndpoint == nil)
         #expect(URL(fileURLWithPath: "/tmp").isRemote == false)
         #expect(try #require(URL(string: "sftp://u@h/a/b/")).normalizedFileURL == standard.url(path: "/a/b"))
         #expect(try #require(URL(string: "sftp://u@h")).remotePath == "/")
-    }
-
-    /// A saved site can hold any text as its host; making its address must not crash.
-    @Test(arguments: ["::1", "2001:db8::1", "fe80::1%en0", "my nas", "a/b", "host:22", "x?y#z", "100%", "a@b", "nas.local", "nas_1"])
-    func anyHostRoundTripsThroughItsURL(host: String) {
-        let endpoint = RemoteEndpoint(host: host, port: 2222, username: "me")
-        #expect(endpoint.url(path: "/home/x").remoteEndpoint == endpoint && endpoint.url(path: "/home/x").remotePath == "/home/x")
-        #expect(RemoteEndpoint(host: "[\(host)]", port: 2222, username: "me") == endpoint)
-    }
-
-    @Test(arguments: ["::1", "2001:db8::1", "nas.local"], [22, 2222])
-    func shownAddressesCanBeTypedBack(host: String, port: Int) {
-        let endpoint = RemoteEndpoint(host: host, port: port, username: "me")
-        #expect(URL(string: BrowserTab.editableAddress(of: endpoint.url(path: "/srv")))?.remoteEndpoint == endpoint)
-        #expect(RemoteEndpoint(host: "::1", port: 2222, username: "me").displayName == "me@[::1]:2222")
     }
 
     @Test func remotePathsNeverEscapeTheRoot() {
@@ -145,8 +131,6 @@ struct SFTPHostKeysTests {
         #expect(keys.check(other, for: endpoint) == .changed(fingerprint: SFTPHostKeys.fingerprint(of: other)))
         answer = false
         #expect(!keys.accept(other, for: endpoint) && keys.trustedKey(for: endpoint) == key)
-        keys.forget(endpoint)
-        #expect(keys.trustedKey(for: endpoint) == nil)
     }
 
     @Test func simultaneousChecksShareOnePrompt() async throws {
@@ -164,14 +148,7 @@ struct SFTPHostKeysTests {
 
     @Test func fingerprintsMatchOpenSSH() throws {
         let server = try LocalSSHServer()
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
-        process.arguments = ["-l", "-E", "sha256", "-f", server.directory.path("host.pub").path]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        try process.run()
-        process.waitUntilExit()
-        let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        let output = try runTool("/usr/bin/ssh-keygen", ["-l", "-E", "sha256", "-f", server.directory.path("host.pub").path])
         #expect(output.contains(SFTPHostKeys.fingerprint(of: server.hostPublicKey)))
     }
 

@@ -4,26 +4,27 @@ import Testing
 
 @MainActor
 struct FileTransfersTests {
-    private let root: URL
+    private let directory: TestDirectory
+    private var root: URL { directory.url }
     private let fm = FileManager.default
 
     init() throws {
-        root = FileManager.default.temporaryDirectory.appendingPathComponent("FolderaTransfer-\(UUID().uuidString)")
-        try fm.createDirectory(at: root.appendingPathComponent("dest"), withIntermediateDirectories: true)
-        try Data("hello".utf8).write(to: root.appendingPathComponent("file.txt"))
+        directory = try TestDirectory()
+        try directory.folder("dest")
+        try directory.file("file.txt", contents: "hello")
     }
 
     @Test func copyIntoSameFolderMakesNamedCopy() async {
-        let result = await FileTransfers.shared.run(.copy, [root.appendingPathComponent("file.txt")], into: root)
+        let result = await FileTransfers.shared.run(.copy, [directory.path("file.txt")], into: root)
         #expect(result.created.map(\.lastPathComponent) == ["file - Copy.txt"])
-        #expect(fm.fileExists(atPath: root.appendingPathComponent("file.txt").path))
+        #expect(fm.fileExists(atPath: directory.path("file.txt").path))
     }
 
     @Test func moveRelocatesAndRecordsUndoInfo() async {
-        let source = root.appendingPathComponent("file.txt")
-        let result = await FileTransfers.shared.run(.move, [source], into: root.appendingPathComponent("dest"))
+        let source = directory.path("file.txt")
+        let result = await FileTransfers.shared.run(.move, [source], into: directory.path("dest"))
         #expect(!fm.fileExists(atPath: source.path))
-        #expect(fm.fileExists(atPath: root.appendingPathComponent("dest/file.txt").path))
+        #expect(fm.fileExists(atPath: directory.path("dest/file.txt").path))
         #expect(result.moved.count == 1)
         #expect(result.moved.first?.from == source.normalizedFileURL)
     }
@@ -60,14 +61,14 @@ struct FileTransfersTests {
     }
 
     @Test func moveIntoSameFolderDoesNothing() async {
-        let result = await FileTransfers.shared.run(.move, [root.appendingPathComponent("file.txt")], into: root)
+        let result = await FileTransfers.shared.run(.move, [directory.path("file.txt")], into: root)
         #expect(result.results.isEmpty)
-        #expect(fm.fileExists(atPath: root.appendingPathComponent("file.txt").path))
+        #expect(fm.fileExists(atPath: directory.path("file.txt").path))
     }
 
     @Test func preparingTransferIsVisibleAndCancellationPreventsTheCopy() async throws {
-        let transfer = FileTransfer(kind: .copy, itemCount: 1, source: root, destination: root.appendingPathComponent("dest"))
-        let source = root.appendingPathComponent("file.txt"), destination = root.appendingPathComponent("dest/file.txt")
+        let transfer = FileTransfer(kind: .copy, itemCount: 1, source: root, destination: directory.path("dest"))
+        let source = directory.path("file.txt"), destination = directory.path("dest/file.txt")
         let release = DispatchSemaphore(value: 0)
         defer { release.signal() }
         let task = Task {
@@ -90,14 +91,13 @@ struct FileTransfersTests {
     }
 
     @Test func failedSourceRemovalRecordsAuthoritativeCopy() throws {
-        let locked = root.appendingPathComponent("locked")
+        let locked = directory.path("locked")
         try fm.createDirectory(at: locked, withIntermediateDirectories: false)
-        let source = locked.appendingPathComponent("source"), destination = root.appendingPathComponent("dest/source")
+        let source = locked.appendingPathComponent("source"), destination = directory.path("dest/source")
         try Data("complete copy".utf8).write(to: source)
         try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: locked.path)
         defer {
             try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path)
-            try? fm.removeItem(at: root)
         }
         let plan = FileTransfers.PlanItem(source: source, destination: destination, isRename: false, deleteSourceAfterCopy: true)
         let result = FileTransfers.execute([plan], progress: TransferProgress())
@@ -116,15 +116,14 @@ struct FileTransfersTests {
     }
 
     @Test func incompleteCopyNeverDeletesMoveSource() throws {
-        let source = root.appendingPathComponent("source")
+        let source = directory.path("source")
         try fm.createDirectory(at: source, withIntermediateDirectories: false)
-        let blocked = source.appendingPathComponent("blocked"), destination = root.appendingPathComponent("dest/source")
+        let blocked = source.appendingPathComponent("blocked"), destination = directory.path("dest/source")
         try Data("good".utf8).write(to: source.appendingPathComponent("good"))
         try Data("must survive".utf8).write(to: blocked)
         try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: blocked.path)
         defer {
             try? fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: blocked.path)
-            try? fm.removeItem(at: root)
         }
         let plan = FileTransfers.PlanItem(source: source, destination: destination, isRename: false, deleteSourceAfterCopy: true)
         let result = FileTransfers.execute([plan], progress: TransferProgress())
@@ -134,13 +133,12 @@ struct FileTransfersTests {
     }
 
     @Test func failedReplaceRestoresCurrentAndLeavesLaterDestinationsAlone() throws {
-        defer { try? fm.removeItem(at: root) }
-        let a = root.appendingPathComponent("dest/a"), b = root.appendingPathComponent("dest/b")
+        let a = directory.path("dest/a"), b = directory.path("dest/b")
         try Data("old A".utf8).write(to: a)
         try Data("old B".utf8).write(to: b)
         let plan = [
-            FileTransfers.PlanItem(source: root.appendingPathComponent("missing"), destination: a, isRename: false, deleteSourceAfterCopy: false, replaceExisting: true),
-            FileTransfers.PlanItem(source: root.appendingPathComponent("file.txt"), destination: b, isRename: false, deleteSourceAfterCopy: false, replaceExisting: true),
+            FileTransfers.PlanItem(source: directory.path("missing"), destination: a, isRename: false, deleteSourceAfterCopy: false, replaceExisting: true),
+            FileTransfers.PlanItem(source: directory.path("file.txt"), destination: b, isRename: false, deleteSourceAfterCopy: false, replaceExisting: true),
         ]
         let result = FileTransfers.execute(plan, progress: TransferProgress())
         #expect(result.error != nil && result.results.isEmpty && result.replaced.isEmpty)
@@ -149,10 +147,9 @@ struct FileTransfersTests {
     }
 
     @Test func cancelledReplaceNeverTrashesUnattemptedDestination() throws {
-        defer { try? fm.removeItem(at: root) }
-        let destination = root.appendingPathComponent("dest/file.txt")
+        let destination = directory.path("dest/file.txt")
         try Data("old".utf8).write(to: destination)
-        let plan = FileTransfers.PlanItem(source: root.appendingPathComponent("file.txt"), destination: destination, isRename: false, deleteSourceAfterCopy: false, replaceExisting: true)
+        let plan = FileTransfers.PlanItem(source: directory.path("file.txt"), destination: destination, isRename: false, deleteSourceAfterCopy: false, replaceExisting: true)
         let progress = TransferProgress()
         progress.cancel()
         let result = FileTransfers.execute([plan], progress: progress)
@@ -162,8 +159,7 @@ struct FileTransfersTests {
     }
 
     @Test func replacementUndoAndRedoRestoreBothVersions() throws {
-        defer { try? fm.removeItem(at: root) }
-        let source = root.appendingPathComponent("file.txt"), destination = root.appendingPathComponent("dest/file.txt")
+        let source = directory.path("file.txt"), destination = directory.path("dest/file.txt")
         try Data("old".utf8).write(to: destination)
         let plan = FileTransfers.PlanItem(source: source, destination: destination, isRename: false, deleteSourceAfterCopy: false, replaceExisting: true)
         let result = FileTransfers.execute([plan], progress: TransferProgress())

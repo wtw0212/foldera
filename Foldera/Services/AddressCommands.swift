@@ -51,9 +51,7 @@ nonisolated enum AddressCommand {
                 return true
             }
             let target = arguments.isEmpty || arguments == "." ? folder : resolve(arguments, in: folder)
-            NSWorkspace.shared.open([target], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration()) { _, error in
-                if let error { Task { @MainActor in BrowserTab.present(error) } }
-            }
+            NSWorkspace.shared.open([target], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration(), completionHandler: presentFailure)
             return true
         }
         if (name == "finder" && arguments.isEmpty) || (name == "open" && arguments == ".") {
@@ -86,9 +84,7 @@ nonisolated enum AddressCommand {
         let preferred = AppSettings.shared.terminalApp
         guard let app = workspace.urlForApplication(withBundleIdentifier: preferred)
             ?? workspace.urlForApplication(withBundleIdentifier: "com.apple.Terminal") else { return }
-        workspace.open([folder], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration()) { _, error in
-            if let error { Task { @MainActor in BrowserTab.present(error) } }
-        }
+        workspace.open([folder], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration(), completionHandler: presentFailure)
     }
 
     /// Runs `line` in a new Terminal window in `folder`, then leaves an interactive shell open there.
@@ -113,9 +109,7 @@ nonisolated enum AddressCommand {
         }
         // Terminal runs .command files; other terminals don't all do, so this always uses Terminal.
         guard let terminal = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") else { return }
-        NSWorkspace.shared.open([script], withApplicationAt: terminal, configuration: NSWorkspace.OpenConfiguration()) { _, error in
-            if let error { Task { @MainActor in BrowserTab.present(error) } }
-        }
+        NSWorkspace.shared.open([script], withApplicationAt: terminal, configuration: NSWorkspace.OpenConfiguration(), completionHandler: presentFailure)
     }
 
     static func shellQuoted(_ string: String) -> String {
@@ -123,6 +117,10 @@ nonisolated enum AddressCommand {
     }
 
     // MARK: Helpers
+
+    private static let presentFailure: @Sendable (NSRunningApplication?, (any Error)?) -> Void = { _, error in
+        if let error { Task { @MainActor in BrowserTab.present(error) } }
+    }
 
     /// "code src/app" → ("code", "src/app").
     static func split(_ text: String) -> (command: String, arguments: String) {
@@ -161,9 +159,7 @@ nonisolated enum AddressCommand {
 
     @MainActor
     private static func launch(_ app: URL) {
-        NSWorkspace.shared.openApplication(at: app, configuration: NSWorkspace.OpenConfiguration()) { _, error in
-            if let error { Task { @MainActor in BrowserTab.present(error) } }
-        }
+        NSWorkspace.shared.openApplication(at: app, configuration: NSWorkspace.OpenConfiguration(), completionHandler: presentFailure)
     }
 
     @MainActor

@@ -706,11 +706,7 @@ struct SFTPLoginTests {
     @Test func encryptedKeysNeedTheirPassphrase() async throws {
         let server = try LocalSSHServer()
         let encrypted = server.directory.path("encrypted")
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
-        process.arguments = ["-q", "-t", "ed25519", "-N", "sesame", "-f", encrypted.path]
-        try process.run()
-        process.waitUntilExit()
+        try runTool("/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "sesame", "-f", encrypted.path])
         try FileManager.default.removeItem(at: server.directory.path("authorized_keys"))
         try FileManager.default.copyItem(at: server.directory.path("encrypted.pub"), to: server.directory.path("authorized_keys"))
         let key = try Data(contentsOf: encrypted)
