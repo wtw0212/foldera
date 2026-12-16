@@ -64,7 +64,12 @@ nonisolated extension RemoteFileSystem {
     func unfollowedEntry(at path: String) async throws -> RemoteEntry? {
         let path = RemotePath.normalize(path)
         guard path != "/" else { return try await entry(at: path) }
-        let items = try await list(RemotePath.parent(of: path))
+        let items: [RemoteEntry]
+        do {
+            items = try await list(RemotePath.parent(of: path))
+        } catch RemoteError.notFound {
+            return nil // its folder is gone, and the item with it
+        }
         // Two items can differ only in how "é" is spelled, and Swift calls those equal. A server that respells names itself
         // still finds its item.
         return items.first { $0.path.utf8.elementsEqual(path.utf8) } ?? items.first { $0.path == path }

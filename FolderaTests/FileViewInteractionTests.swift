@@ -95,8 +95,6 @@ struct FileViewInteractionTests {
         #expect(!table.validateUserInterfaceItem(copy) && !grid.validateMenuItem(copy))
         recorder.hasSelection = true
         #expect(table.validateUserInterfaceItem(copy) && grid.validateMenuItem(copy))
-        table.updateTrackingAreas(); table.updateTrackingAreas()
-        grid.updateTrackingAreas(); grid.updateTrackingAreas()
         #expect(table.columnsMaxX == table.bounds.width)
         #expect(table.acceptsPreviewPanelControl(nil) && grid.acceptsPreviewPanelControl(nil))
     }

@@ -16,15 +16,6 @@ struct FileUndoTests {
 
     private func exists(_ path: String) -> Bool { fm.fileExists(atPath: directory.path(path).path) }
 
-    @Test func renameUndoAndRedo() throws {
-        let a = directory.path("a.txt")
-        let b = try FileOperations.rename(a, to: "b.txt")
-        let redo = try FileUndo.revert(.renamed(from: a, to: b))
-        #expect(exists("a.txt") && !exists("b.txt"))
-        _ = try FileUndo.revert(redo)
-        #expect(exists("b.txt") && !exists("a.txt"))
-    }
-
     @Test func caseOnlyRenameUndoAndRedo() throws {
         let a = directory.path("a.txt")
         let b = try FileOperations.rename(a, to: "A.txt")

@@ -17,22 +17,6 @@ struct FileViewContent {
     var takesFocus = true
 }
 
-/// The table or the collection view, as their coordinator uses it.
-protocol FileItemsView: NSView {
-    var commands: FileViewCommands? { get set }
-    /// Called when the view takes keyboard focus (used to track the active pane).
-    var onFocus: (() -> Void)? { get set }
-    var selectedRows: [Int] { get }
-
-    /// Asks for every item again.
-    func reload(mode: ViewMode, selecting rows: IndexSet)
-    /// Selects `rows` and scrolls to the first, unless they are the selection already.
-    func show(_ rows: IndexSet)
-    /// Scrolls to an item and returns its name, to be edited in place.
-    func nameEditor(row: Int) -> (label: NSTextField, setEditing: (Bool) -> Void)?
-    func setDraggingSourceOperationMask(_ mask: NSDragOperation, forLocal isLocal: Bool)
-}
-
 /// The part of the list and icon views that is the same: what they show, their selection, renaming in place, and the commands
 /// of their keys and menus. Each adds the data source and delegate its own view needs.
 class FileViewCoordinator<ItemsView: FileItemsView>: NSObject, FileViewCommands {
@@ -144,8 +128,8 @@ class FileViewCoordinator<ItemsView: FileItemsView>: NSObject, FileViewCommands 
     }
 
     func beginEditing(row: Int) {
-        guard let tab, items.indices.contains(row), let name = view?.nameEditor(row: row) else { return }
-        renamer.begin(field: name.label, item: items[row], showExtensions: presentation.showExtensions, tab: tab, setEditing: name.setEditing)
+        guard let tab, items.indices.contains(row), let cell = view?.revealNameCell(row: row) else { return }
+        renamer.begin(field: cell.nameLabel, item: items[row], showExtensions: presentation.showExtensions, tab: tab, setEditing: cell.setEditing)
     }
 
     /// Dropping on a folder targets that folder; anywhere else targets the current folder.
@@ -183,7 +167,7 @@ class FileViewCoordinator<ItemsView: FileItemsView>: NSObject, FileViewCommands 
         // Selection may have just changed from the right-click; push it to the tab first.
         pushSelection()
         return row >= 0
-            ? ContextMenus.itemMenu(tab: content.tab, openInNewTab: content.openInNewTab)
+            ? ContextMenus.itemMenu(tab: content.tab, share: { [weak view] in view?.share($0, from: row) }, openInNewTab: content.openInNewTab)
             : ContextMenus.backgroundMenu(tab: content.tab)
     }
 }

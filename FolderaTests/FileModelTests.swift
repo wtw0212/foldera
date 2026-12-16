@@ -60,8 +60,8 @@ struct FileModelTests {
 
     @Test func directoryLoadingIncludesHiddenItemsAndReportsMissingFolders() async throws {
         let directory = try TestDirectory()
-        let file = try directory.file("visible.txt"), hidden = try directory.file(".hidden")
-        #expect(Set(try await DirectoryLoader.load(directory.url).map(\.url)) == [file, hidden])
+        let file = try directory.file("visible.txt"), hidden = try directory.file(".hidden"), folder = try directory.folder("folder")
+        #expect(Set(try await DirectoryLoader.load(directory.url).map(\.url)) == [file, hidden, folder])
         await #expect(throws: (any Error).self) { try await DirectoryLoader.load(directory.path("missing")) }
     }
 

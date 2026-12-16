@@ -29,15 +29,4 @@ struct DualPaneTests {
         #expect(fm.fileExists(atPath: root.appendingPathComponent("target/note.txt").path))
         #expect(fm.fileExists(atPath: root.appendingPathComponent("note.txt").path))
     }
-
-    @Test func focusSwitchesActiveTab() {
-        let model = ExplorerWindowModel(url: FileManager.default.temporaryDirectory)
-        #expect(model.otherTab == nil)
-        model.toggleDualPane()
-        model.focusedPane = .secondary
-        #expect(model.activeTab === model.secondaryTab)
-        #expect(model.otherTab === model.primaryTab)
-        model.toggleDualPane()
-        #expect(model.activeTab === model.primaryTab)
-    }
 }

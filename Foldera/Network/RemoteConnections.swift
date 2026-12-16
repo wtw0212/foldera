@@ -17,7 +17,7 @@ final class RemoteConnections {
     @ObservationIgnored private var pending: [RemoteEndpoint: Readiness] = [:]
     @ObservationIgnored private var generations: [RemoteEndpoint: Int] = [:]
     @ObservationIgnored private let connector: (RemoteEndpoint) async throws -> any RemoteFileSystem
-    /// Replacements whose old item still sits under a backup name (see `commit(_:to:on:replacing:isStaging:)`).
+    /// Replacements whose old item still sits under a backup name (see `commit(_:to:on:replacing:stagingDirectory:)`).
     @ObservationIgnored let journal: SwapJournal
     @ObservationIgnored var swapsInFlight: Set<PendingSwap> = []
     /// Makes the private staging and backup directory names unique. Tests replace it to force collisions.

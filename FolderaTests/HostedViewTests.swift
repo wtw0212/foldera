@@ -107,7 +107,7 @@ struct HostedViewTests {
         host.view.rootView = list(tab)
         host.view.layoutSubtreeIfNeeded()
         try await eventually { table.numberOfColumns == 4 }
-        #expect(table.rowInColumns(at: NSPoint(x: table.columnsMaxX + 1, y: 10)) == -1)
+        #expect(table.itemRow(at: NSPoint(x: table.columnsMaxX + 1, y: 10)) == nil)
     }
 
     @Test func hidingTheLastColumnKeepsRowsClickable() async throws {
@@ -119,8 +119,62 @@ struct HostedViewTests {
         try await eventually { host.descendants(FileTableView.self).first?.numberOfRows == 1 }
         let table = try #require(host.descendants(FileTableView.self).first)
         #expect(table.tableColumns.last?.isHidden == true)
-        #expect(table.rowInColumns(at: NSPoint(x: 20, y: 10)) == 0)
-        #expect(table.rowInColumns(at: NSPoint(x: table.columnsMaxX + 1, y: 10)) == -1)
+        #expect(table.itemRow(at: NSPoint(x: 20, y: 10)) == 0)
+        #expect(table.itemRow(at: NSPoint(x: table.columnsMaxX + 1, y: 10)) == nil)
+    }
+
+    private func itemsView(in host: TestHost<AnyView>, icons: Bool) -> (any FileItemsView)? {
+        icons ? host.descendants(FileCollectionView.self).first : host.descendants(FileTableView.self).first
+    }
+
+    private func mouseEvent(_ type: NSEvent.EventType, at point: NSPoint, in view: NSView) throws -> NSEvent {
+        try #require(NSEvent.mouseEvent(
+            with: type, location: view.convert(point, to: nil), modifierFlags: [], timestamp: 0,
+            windowNumber: view.window?.windowNumber ?? 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 0
+        ))
+    }
+
+    @Test(arguments: [false, true])
+    func onlyTheItemUnderThePointerIsHighlighted(icons: Bool) async throws {
+        let directory = try TestDirectory()
+        for name in ["a.txt", "b.txt"] { try directory.file(name) }
+        let tab = try await loadedTab(directory.url)
+        let host = TestHost(icons ? AnyView(grid(tab, mode: .largeIcons)) : AnyView(list(tab)))
+        try await eventually { itemsView(in: host, icons: icons)?.nameCell(row: 1) != nil }
+        let view = try #require(itemsView(in: host, icons: icons))
+        func highlighted() -> [Int] {
+            (0..<2).filter { row in
+                if let table = view as? FileTableView { return (table.rowView(atRow: row, makeIfNecessary: false) as? FileRowView)?.isHovered == true }
+                return (view.nameCell(row: row) as? FileGridCell)?.isHovered == true
+            }
+        }
+        for row in [0, 1] {
+            let frame = view.itemFrame(row: row)
+            view.hover.mouseMoved(with: try mouseEvent(.mouseMoved, at: NSPoint(x: frame.minX + 20, y: frame.midY), in: view))
+            #expect(highlighted() == [row] && view.hover.row == row)
+        }
+        view.hover.mouseExited(with: try mouseEvent(.mouseMoved, at: .zero, in: view))
+        #expect(highlighted().isEmpty && view.trackingAreas.filter { $0.owner === view.hover }.count == 1)
+    }
+
+    /// The second slow click on a name renames it, unless the selection has changed before the rename starts.
+    @Test(arguments: [false, true], [false, true])
+    func slowClicksOnANameRenameIt(icons: Bool, selectingAnother: Bool) async throws {
+        let directory = try TestDirectory(), first = try directory.file("a.txt")
+        try directory.file("b.txt")
+        let tab = try await loadedTab(directory.url)
+        tab.selection = [first]
+        let host = TestHost(icons ? AnyView(grid(tab, mode: .largeIcons)) : AnyView(list(tab)))
+        // A new view takes the focus a moment later.
+        try await eventually { (host.window.firstResponder as? any FileItemsView)?.nameCell(row: 1) != nil }
+        let view = try #require(itemsView(in: host, icons: icons)), label = try #require(view.nameCell(row: 0)?.nameLabel)
+        let point = label.convert(NSPoint(x: label.bounds.midX, y: label.bounds.midY), to: view)
+        #expect(view.isOnName(point, row: 0) && !view.isOnName(point, row: 1) && !view.isOnName(view.itemFrame(row: 0).origin, row: 0))
+        view.slowClick.mouseDown(try mouseEvent(.leftMouseDown, at: point, in: view), wasOnlySelection: true, onLabel: true, wasFocused: true)
+        view.slowClickReleased(try mouseEvent(.leftMouseUp, at: point, in: view), row: 0)
+        if selectingAnother { view.show([1]) }
+        try await eventually { !view.slowClick.isPending }
+        #expect((tab.renameRequest != nil || host.window.firstResponder is NSText) == !selectingAnother)
     }
 
     /// The view keeps its rows while a name is edited, so its data must not change under it either.
@@ -208,9 +262,9 @@ struct HostedViewTests {
         #expect(reopened.columns == tab.columns)
         coordinator.beginEditing(row: 0)
         let cell = try #require(table.view(atColumn: table.column(withIdentifier: .init("name")), row: 0, makeIfNecessary: true) as? NameCellView)
-        #expect(cell.label.isEditable && cell.label.currentEditor() != nil)
-        #expect(cell.label.stringValue == file.lastPathComponent)
-        cell.label.currentEditor()?.string = "renamed.txt"
+        #expect(cell.nameLabel.isEditable && cell.nameLabel.currentEditor() != nil)
+        #expect(cell.nameLabel.stringValue == file.lastPathComponent)
+        cell.nameLabel.currentEditor()?.string = "renamed.txt"
         host.window.makeFirstResponder(table)
         try await eventually { FileOperations.exists(directory.path("renamed.txt")) }
         #expect(!FileOperations.exists(file))

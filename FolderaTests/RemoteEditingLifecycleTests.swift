@@ -201,23 +201,6 @@ struct RemoteEditingLifecycleTests {
         #expect(manager.sessions.isEmpty)
     }
 
-    /// Records written before versions included more than a date can't vouch for their copy: it's kept for recovery.
-    @Test func olderRecordsKeepTheirCopiesForRecovery() async throws {
-        var manager: RemoteEditing? = editing()
-        let original = try remote.file("old.txt", contents: "v1")
-        let local = try #require(await manager?.open(uniqueEndpoint().url(path: original.path)))
-        let session = try #require(manager?.sessions.first)
-        let metadata = session.directory.appendingPathComponent("session.json")
-        var record = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: metadata)) as? [String: Any])
-        record["uploadedVersion"] = Date().timeIntervalSinceReferenceDate
-        record["closed"] = true
-        try JSONSerialization.data(withJSONObject: record).write(to: metadata, options: .atomic)
-        manager = nil // ended without cleaning up
-        let restored = editing()
-        #expect(restored.hasRecoveredSessions && FileOperations.exists(local))
-        restored.prepareToQuit()
-    }
-
     @Test func failedFinishRetainsTheOnlyUnsentCopy() async throws {
         let errors = ErrorCollector()
         let manager = editing()

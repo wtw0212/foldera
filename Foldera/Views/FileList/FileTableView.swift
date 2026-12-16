@@ -104,6 +104,9 @@ enum FileKeys {
 final class FileTableView: NSTableView, FileItemsView {
     weak var commands: FileViewCommands?
     var onFocus: (() -> Void)?
+    let hover = HoverTracker()
+    let slowClick = SlowClickRename()
+    var zoomGesture = ZoomGesture()
 
     var selectedRows: [Int] { Array(selectedRowIndexes) }
 
@@ -115,17 +118,32 @@ final class FileTableView: NSTableView, FileItemsView {
         if let first = rows.first { scrollRowToVisible(first) }
     }
 
-    func nameEditor(row: Int) -> (label: NSTextField, setEditing: (Bool) -> Void)? {
+    func itemRow(at point: NSPoint) -> Int? {
+        let row = row(at: point)
+        return point.x > columnsMaxX || row < 0 ? nil : row
+    }
+
+    func itemFrame(row: Int) -> NSRect { rect(ofRow: row) }
+
+    func showHover(on row: Int?) {
+        enumerateAvailableRowViews { view, index in (view as? FileRowView)?.isHovered = index == row }
+    }
+
+    func nameCell(row: Int) -> (any NameCell)? { nameCell(row: row, makeIfNecessary: false) }
+
+    func revealNameCell(row: Int) -> (any NameCell)? {
         scrollRowToVisible(row)
+        return nameCell(row: row, makeIfNecessary: true)
+    }
+
+    private func nameCell(row: Int, makeIfNecessary: Bool) -> NameCellView? {
         let column = column(withIdentifier: NSUserInterfaceItemIdentifier(FileColumn.name.rawValue))
-        guard column >= 0, let cell = view(atColumn: column, row: row, makeIfNecessary: true) as? NameCellView else { return nil }
-        return (cell.label, cell.setEditing)
+        return column < 0 ? nil : view(atColumn: column, row: row, makeIfNecessary: makeIfNecessary) as? NameCellView
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        // Otherwise a new window starts in the search field, whose editor wakes spelling and AutoFill.
-        window?.initialFirstResponder = self
+        movedToWindow()
     }
 
     override func becomeFirstResponder() -> Bool {
@@ -139,11 +157,6 @@ final class FileTableView: NSTableView, FileItemsView {
         tableColumns.lastIndex { !$0.isHidden }.map { rect(ofColumn: $0).maxX } ?? bounds.width
     }
 
-    /// The row under `point`, or -1 in the empty space right of the columns (Explorer behavior).
-    func rowInColumns(at point: NSPoint) -> Int {
-        point.x > columnsMaxX ? -1 : row(at: point)
-    }
-
     /// Row highlights follow the column edge, so redraw them when columns change size or order.
     override func tile() {
         super.tile()
@@ -151,42 +164,21 @@ final class FileTableView: NSTableView, FileItemsView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        let point = convert(event.locationInWindow, from: nil)
         // Empty space (right of the columns or below the last row) starts a selection box, like Explorer.
         // It never reaches the table, so a double-click there doesn't open the row at the same height.
-        if point.x > columnsMaxX || row(at: point) < 0 {
+        guard let row = itemRow(for: event) else {
             slowClick.cancel()
             if event.clickCount == 1 { trackSelectionBox(from: event) }
             return
         }
-        let row = row(at: point)
-        slowClick.mouseDown(event, in: self, target: row, isOnlySelection: isOnlySelection, isOnLabel: { self.isOnNameLabel(point, row: $0) })
+        slowClickPressed(event, row: row)
         super.mouseDown(with: event)
-        // The table tracks the press itself, so the release usually arrives here rather than in mouseUp.
-        if let release = NSApp.currentEvent, release.type == .leftMouseUp { slowClickReleased(release, row: row) }
+        slowClickReleased(NSApp.currentEvent, row: row)
     }
 
     override func mouseUp(with event: NSEvent) {
         super.mouseUp(with: event)
-        let row = row(at: convert(event.locationInWindow, from: nil))
-        if row >= 0 { slowClickReleased(event, row: row) }
-    }
-
-    // MARK: Slow click to rename
-
-    let slowClick = SlowClickRename()
-
-    private func slowClickReleased(_ event: NSEvent, row: Int) {
-        slowClick.released(event, in: self, target: row, isOnlySelection: isOnlySelection) { [weak self] in self?.commands?.beginRename() }
-    }
-
-    private func isOnlySelection(_ row: Int) -> Bool { selectedRowIndexes == IndexSet(integer: row) }
-
-    /// Only the name text renames, like Explorer; the icon and the rest of the row just select.
-    func isOnNameLabel(_ point: NSPoint, row: Int) -> Bool {
-        let column = column(at: point)
-        let cell = column >= 0 ? view(atColumn: column, row: row, makeIfNecessary: false) as? NameCellView : nil
-        return SlowClickRename.hits(point, label: cell?.label, in: self)
+        slowClickReleased(event, row: itemRow(for: event))
     }
 
     override func resignFirstResponder() -> Bool {
@@ -195,10 +187,7 @@ final class FileTableView: NSTableView, FileItemsView {
     }
 
     override func otherMouseUp(with event: NSEvent) {
-        slowClick.cancel()
-        guard event.buttonNumber == 2 else { return super.otherMouseUp(with: event) }
-        let row = rowInColumns(at: convert(event.locationInWindow, from: nil))
-        if row >= 0 { commands?.openInBackgroundTab(index: row) }
+        if !handlesMiddleClick(event) { super.otherMouseUp(with: event) }
     }
 
     /// Drags a selection box; rows it touches (within the columns) become selected. ⌘ or ⇧ adds to the selection.
@@ -234,99 +223,36 @@ final class FileTableView: NSTableView, FileItemsView {
         }
     }
 
-    // MARK: Hover
-    // One tracking area for the whole list, so at most one row is ever highlighted. Per-row tracking
-    // missed "mouse exited" events when rows were scrolled or reloaded under the pointer, leaving
-    // stale highlights behind.
-
-    private var hoverTracking: NSTrackingArea?
-    private var hoveredRow = -1 {
-        didSet {
-            guard hoveredRow != oldValue else { return }
-            setHover(oldValue, false)
-            setHover(hoveredRow, true)
-        }
-    }
-
-    private func setHover(_ row: Int, _ hovered: Bool) {
-        guard row >= 0, row < numberOfRows else { return }
-        (rowView(atRow: row, makeIfNecessary: false) as? FileRowView)?.isHovered = hovered
-    }
-
-    /// Re-reads which row is under the pointer (after scrolling, reloading or a mouse move).
-    func refreshHover() {
-        guard let window else { hoveredRow = -1; return }
-        let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
-        let inside = visibleRect.contains(point) && window.isKeyWindow
-        // Clear every row first so nothing stale survives a reload.
-        let visible = rows(in: visibleRect)
-        for row in visible.location..<(visible.location + visible.length) {
-            if let view = rowView(atRow: row, makeIfNecessary: false) as? FileRowView, view.isHovered, row != hoveredRow {
-                view.isHovered = false
-            }
-        }
-        let row = inside ? rowInColumns(at: point) : -1
-        if row == hoveredRow { setHover(row, true) } else { hoveredRow = row }
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let hoverTracking { removeTrackingArea(hoverTracking) }
-        let area = NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self)
-        addTrackingArea(area)
-        hoverTracking = area
-    }
-
-    override func mouseMoved(with event: NSEvent) {
-        super.mouseMoved(with: event)
-        hoveredRow = rowInColumns(at: convert(event.locationInWindow, from: nil))
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        super.mouseExited(with: event)
-        hoveredRow = -1
-    }
-
     override func scrollWheel(with event: NSEvent) {
-        if ZoomGesture.isZoomScroll(event), let commands {
-            let step = zoomGesture.step(for: event)
-            if step != 0 { commands.zoom(in: step > 0) }
-            return
-        }
+        if ZoomGesture.isZoomScroll(event), handlesZoom(event) { return }
         slowClick.cancel()
         super.scrollWheel(with: event)
-        refreshHover()
+        hover.refresh()
+    }
+
+    override func magnify(with event: NSEvent) {
+        if !handlesZoom(event) { super.magnify(with: event) }
     }
 
     override func reloadData() {
         slowClick.cancel()
         super.reloadData()
-        DispatchQueue.main.async { [weak self] in self?.refreshHover() }
+        hover.refreshAfterReload()
     }
 
     override func didAdd(_ rowView: NSTableRowView, forRow row: Int) {
         super.didAdd(rowView, forRow: row)
-        (rowView as? FileRowView)?.isHovered = row == hoveredRow
+        (rowView as? FileRowView)?.isHovered = row == hover.row
     }
 
     override func keyDown(with event: NSEvent) {
-        slowClick.cancel()
-        if let commands, FileKeys.handle(event, commands) { return }
-        super.keyDown(with: event)
-    }
-
-    private var zoomGesture = ZoomGesture()
-
-    override func magnify(with event: NSEvent) {
-        guard let commands else { return super.magnify(with: event) }
-        let step = zoomGesture.step(for: event)
-        if step != 0 { commands.zoom(in: step > 0) }
+        if !handlesKey(event) { super.keyDown(with: event) }
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
         slowClick.cancel()
-        let row = rowInColumns(at: convert(event.locationInWindow, from: nil))
-        if row >= 0 {
+        let row = itemRow(for: event)
+        if let row {
             if !selectedRowIndexes.contains(row) {
                 selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
             }
@@ -334,7 +260,7 @@ final class FileTableView: NSTableView, FileItemsView {
             deselectAll(nil)
         }
         window?.makeFirstResponder(self)
-        return commands?.contextMenu(forRow: row)
+        return commands?.contextMenu(forRow: row ?? -1)
     }
 
     // MARK: Responder chain (Edit menu)

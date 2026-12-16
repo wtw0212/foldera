@@ -55,24 +55,7 @@ final class RemoteEditing {
         let remote: URL
         let name: String
         let uploadedVersion: Version?
-        var closed = false
-
-        init(remote: URL, name: String, uploadedVersion: Version?, closed: Bool) {
-            self.remote = remote
-            self.name = name
-            self.uploadedVersion = uploadedVersion
-            self.closed = closed
-        }
-
-        /// Records from older versions hold a date instead: their copies count as never uploaded, so they're
-        /// kept for recovery rather than deleted.
-        init(from decoder: any Decoder) throws {
-            let container = try decoder.container(keyedBy: CodingKeys.self)
-            remote = try container.decode(URL.self, forKey: .remote)
-            name = try container.decode(String.self, forKey: .name)
-            uploadedVersion = try? container.decodeIfPresent(Version.self, forKey: .uploadedVersion)
-            closed = try container.decodeIfPresent(Bool.self, forKey: .closed) ?? false
-        }
+        let closed: Bool
     }
 
     private(set) var sessions: [Session] = []
@@ -95,15 +78,6 @@ final class RemoteEditing {
         self.connections = connections
         self.folder = folder ?? Self.defaultFolder
         self.openFile = openFile
-        if folder == nil, !Self.isTestHost {
-            // Older copies have no upload records: preserve them for manual recovery.
-            let legacy = FileManager.default.temporaryDirectory.appendingPathComponent("Foldera Remote Files")
-            if FileOperations.exists(legacy) {
-                try? prepareFolder()
-                let destination = FileOperations.uniqueURL(named: "Recovered Temporary Files", in: self.folder)
-                try? FileOperations.moveItem(legacy, to: destination)
-            }
-        }
         restoreSessions()
     }
 
@@ -115,7 +89,7 @@ final class RemoteEditing {
             .appendingPathComponent("Foldera/Remote Files", isDirectory: true)
     }
 
-    /// Unit and UI test hosts never recover or migrate the user's real editing copies.
+    /// Unit and UI test hosts never recover the user's real editing copies.
     private static var isTestHost: Bool {
         Bundle.main.bundleIdentifier == "com.wtw0212.foldera.test-host"
             || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil

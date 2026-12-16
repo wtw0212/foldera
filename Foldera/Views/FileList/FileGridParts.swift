@@ -52,7 +52,7 @@ final class FileGridLayout: NSCollectionViewFlowLayout {
 // MARK: - Cell
 
 /// One item in the icon, list, tiles or content layouts.
-final class FileGridCell: NSView {
+final class FileGridCell: NSView, NameCell {
     let iconView = NSImageView()
     let nameLabel = NSTextField(labelWithString: "")
     private let detailLabels = (0..<3).map { _ in NSTextField(labelWithString: "") }
@@ -96,7 +96,7 @@ final class FileGridCell: NSView {
 
     func configure(item: FileItem, mode: ViewMode, showExtensions: Bool, dimmed: Bool) {
         self.mode = mode
-        nameLabel.stringValue = item.title(showExtensions: showExtensions)
+        showName(of: item, showExtensions: showExtensions, dimmed: dimmed)
         let details: [String] = switch mode {
         case .tiles:
             [item.localizedKind, item.isNavigable ? "" : FileFormat.size(item.size)]
@@ -112,21 +112,13 @@ final class FileGridCell: NSView {
             label.stringValue = index < details.count ? details[index] : ""
             label.isHidden = index >= details.count
         }
-        alphaValue = dimmed ? 0.5 : 1
-        // Hidden items get a faded icon and gray name, like Explorer.
-        iconView.alphaValue = item.isHidden ? 0.45 : 1
-        nameLabel.textColor = item.isHidden ? Theme.tertiaryText : Theme.text
         toolTip = item.name
         needsLayout = true
     }
 
     func setEditing(_ editing: Bool) {
         isEditingName = editing
-        nameLabel.isEditable = editing
-        nameLabel.isSelectable = editing
-        nameLabel.isBordered = editing
-        nameLabel.drawsBackground = editing
-        nameLabel.backgroundColor = Theme.content
+        setNameEditable(editing)
         nameLabel.maximumNumberOfLines = editing ? 1 : (isIconMode ? 2 : 1)
         needsLayout = true
     }
@@ -235,6 +227,9 @@ final class FileCollectionView: NSCollectionView, FileItemsView {
     weak var commands: FileViewCommands?
     var onFocus: (() -> Void)?
     var onDoubleClick: ((IndexPath) -> Void)?
+    let hover = HoverTracker()
+    let slowClick = SlowClickRename()
+    var zoomGesture = ZoomGesture()
 
     var selectedRows: [Int] { selectionIndexPaths.map(\.item) }
 
@@ -255,12 +250,22 @@ final class FileCollectionView: NSCollectionView, FileItemsView {
         if let first = paths.min() { scrollToItems(at: [first], scrollPosition: [.nearestHorizontalEdge, .nearestVerticalEdge]) }
     }
 
-    func nameEditor(row: Int) -> (label: NSTextField, setEditing: (Bool) -> Void)? {
-        let indexPath = IndexPath(item: row, section: 0)
-        scrollToItems(at: [indexPath], scrollPosition: [.nearestHorizontalEdge, .nearestVerticalEdge])
+    func itemRow(at point: NSPoint) -> Int? { indexPathForItem(at: point)?.item }
+
+    func itemFrame(row: Int) -> NSRect { layoutAttributesForItem(at: IndexPath(item: row, section: 0))?.frame ?? .zero }
+
+    func showHover(on row: Int?) {
+        for indexPath in indexPathsForVisibleItems() {
+            (item(at: indexPath) as? FileGridItem)?.cell.isHovered = indexPath.item == row
+        }
+    }
+
+    func nameCell(row: Int) -> (any NameCell)? { (item(at: IndexPath(item: row, section: 0)) as? FileGridItem)?.cell }
+
+    func revealNameCell(row: Int) -> (any NameCell)? {
+        scrollToItems(at: Self.indexPaths([row]), scrollPosition: [.nearestHorizontalEdge, .nearestVerticalEdge])
         layoutSubtreeIfNeeded()
-        guard let cell = (item(at: indexPath) as? FileGridItem)?.cell else { return nil }
-        return (cell.nameLabel, cell.setEditing)
+        return nameCell(row: row)
     }
 
     private static func indexPaths(_ rows: IndexSet) -> Set<IndexPath> { Set(rows.map { IndexPath(item: $0, section: 0) }) }
@@ -269,65 +274,38 @@ final class FileCollectionView: NSCollectionView, FileItemsView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        // Otherwise a new window starts in the search field, whose editor wakes spelling and AutoFill.
-        window?.initialFirstResponder = self
+        movedToWindow()
     }
 
     /// Like Finder and Explorer, a click on an inactive window also selects.
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func mouseDown(with event: NSEvent) {
-        let point = convert(event.locationInWindow, from: nil)
-        let indexPath = indexPathForItem(at: point)
-        slowClick.mouseDown(event, in: self, target: indexPath, isOnlySelection: isOnlySelection, isOnLabel: { self.isOnNameLabel(point, at: $0) })
+        let row = itemRow(for: event)
+        slowClickPressed(event, row: row)
         window?.makeFirstResponder(self)
         super.mouseDown(with: event)
-        if event.clickCount == 2, let indexPath {
-            onDoubleClick?(indexPath)
+        if event.clickCount == 2, let row {
+            onDoubleClick?(IndexPath(item: row, section: 0))
         }
-        if let release = NSApp.currentEvent, release.type == .leftMouseUp, let indexPath { slowClickReleased(release, at: indexPath) }
+        slowClickReleased(NSApp.currentEvent, row: row)
     }
 
     override func mouseUp(with event: NSEvent) {
         super.mouseUp(with: event)
-        if let indexPath = indexPathForItem(at: convert(event.locationInWindow, from: nil)) { slowClickReleased(event, at: indexPath) }
-    }
-
-    // MARK: Slow click to rename
-
-    let slowClick = SlowClickRename()
-
-    private func slowClickReleased(_ event: NSEvent, at indexPath: IndexPath) {
-        slowClick.released(event, in: self, target: indexPath, isOnlySelection: isOnlySelection) { [weak self] in self?.commands?.beginRename() }
-    }
-
-    private func isOnlySelection(_ indexPath: IndexPath) -> Bool { selectionIndexPaths == [indexPath] }
-
-    /// Only the name renames, like Explorer; the icon and details just select.
-    func isOnNameLabel(_ point: NSPoint, at indexPath: IndexPath) -> Bool {
-        SlowClickRename.hits(point, label: (item(at: indexPath) as? FileGridItem)?.cell.nameLabel, in: self)
+        slowClickReleased(event, row: itemRow(for: event))
     }
 
     override func otherMouseUp(with event: NSEvent) {
-        slowClick.cancel()
-        guard event.buttonNumber == 2 else { return super.otherMouseUp(with: event) }
-        if let indexPath = indexPathForItem(at: convert(event.locationInWindow, from: nil)) {
-            commands?.openInBackgroundTab(index: indexPath.item)
-        }
+        if !handlesMiddleClick(event) { super.otherMouseUp(with: event) }
     }
 
     override func keyDown(with event: NSEvent) {
-        slowClick.cancel()
-        if let commands, FileKeys.handle(event, commands) { return }
-        super.keyDown(with: event)
+        if !handlesKey(event) { super.keyDown(with: event) }
     }
 
-    private var zoomGesture = ZoomGesture()
-
     override func magnify(with event: NSEvent) {
-        guard let commands else { return super.magnify(with: event) }
-        let step = zoomGesture.step(for: event)
-        if step != 0 { commands.zoom(in: step > 0) }
+        if !handlesZoom(event) { super.magnify(with: event) }
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -348,59 +326,17 @@ final class FileCollectionView: NSCollectionView, FileItemsView {
         return commands?.contextMenu(forRow: indexPath?.item ?? -1)
     }
 
-    // MARK: Hover (one tracking area for the whole grid; see FileTableView)
-
-    private var hoverTracking: NSTrackingArea?
-    private var hoveredIndex: IndexPath? {
-        didSet { if hoveredIndex != oldValue { applyHover() } }
-    }
-
-    private func applyHover() {
-        for indexPath in indexPathsForVisibleItems() {
-            (item(at: indexPath) as? FileGridItem)?.cell.isHovered = indexPath == hoveredIndex
-        }
-    }
-
-    func refreshHover() {
-        guard let window else { hoveredIndex = nil; return }
-        let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
-        hoveredIndex = window.isKeyWindow && visibleRect.contains(point) ? indexPathForItem(at: point) : nil
-        applyHover()
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let hoverTracking { removeTrackingArea(hoverTracking) }
-        let area = NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self)
-        addTrackingArea(area)
-        hoverTracking = area
-    }
-
-    override func mouseMoved(with event: NSEvent) {
-        super.mouseMoved(with: event)
-        hoveredIndex = indexPathForItem(at: convert(event.locationInWindow, from: nil))
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        super.mouseExited(with: event)
-        hoveredIndex = nil
-    }
-
     override func scrollWheel(with event: NSEvent) {
-        if ZoomGesture.isZoomScroll(event), let commands {
-            let step = zoomGesture.step(for: event)
-            if step != 0 { commands.zoom(in: step > 0) }
-            return
-        }
+        if ZoomGesture.isZoomScroll(event), handlesZoom(event) { return }
         slowClick.cancel()
         super.scrollWheel(with: event)
-        refreshHover()
+        hover.refresh()
     }
 
     override func reloadData() {
         slowClick.cancel()
         super.reloadData()
-        DispatchQueue.main.async { [weak self] in self?.refreshHover() }
+        hover.refreshAfterReload()
     }
 
     override func becomeFirstResponder() -> Bool {

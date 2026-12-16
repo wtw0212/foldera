@@ -39,10 +39,7 @@ struct DetailsPane: View {
                     ItemDetails(item: item)
                 } else if selected.count > 1 {
                     header(icon: FileIcons.icon(for: selected[0]), title: L10n.format("items.selected", selected.count))
-                    let files = selected.filter { !$0.isNavigable }
-                    if !files.isEmpty {
-                        property(L10n.text("Size"), FileFormat.totalSize(files.reduce(0) { $0 + ($1.size ?? 0) }))
-                    }
+                    if let size = selected.fileSize { property(L10n.text("Size"), size) }
                 } else {
                     header(icon: FileIcons.icon(forPath: tab.url), title: tab.title)
                     if tab.isThisMac {
@@ -103,11 +100,7 @@ private struct ItemDetails: View {
             Text(L10n.text("Properties"))
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(Theme.text.swiftUI)
-            if !item.isNavigable { property(L10n.text("Size"), FileFormat.totalSize(item.size ?? 0)) }
-            if let dimensions { property(L10n.text("Dimensions"), dimensions) }
-            property(L10n.text("Date modified"), FileFormat.date(item.dateModified))
-            property(L10n.text("Date created"), FileFormat.date(item.dateCreated))
-            property(L10n.text("Location"), FileFormat.location(of: item.url))
+            ForEach(item.properties(dimensions: dimensions), id: \.title) { property($0.title, $0.value) }
         }
         .task(id: previewID) {
             dimensions = nil

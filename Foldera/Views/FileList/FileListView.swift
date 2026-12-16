@@ -160,16 +160,11 @@ struct FileListView: NSViewRepresentable {
         func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
             guard let tableColumn, let column = Column(rawValue: tableColumn.identifier.rawValue) else { return nil }
             let item = items[row]
-            let alpha: CGFloat = isCut(item) ? 0.5 : 1
             if column == .name {
                 let cell = tableView.makeView(withIdentifier: NameCellView.identifier, owner: nil) as? NameCellView ?? NameCellView()
                 cell.iconView.image = FileIcons.icon(for: item)
-                // Hidden items (shown with "Hidden items" on) get a faded icon and gray name, like Explorer.
-                cell.iconView.alphaValue = item.isHidden ? 0.45 : 1
-                cell.label.textColor = item.isHidden ? Theme.tertiaryText : Theme.text
-                cell.label.stringValue = item.title(showExtensions: presentation.showExtensions)
+                cell.showName(of: item, showExtensions: presentation.showExtensions, dimmed: isCut(item))
                 cell.setEditing(false)
-                cell.alphaValue = alpha
                 return cell
             }
             let cell = tableView.makeView(withIdentifier: TextCellView.identifier, owner: nil) as? TextCellView ?? TextCellView()
@@ -182,7 +177,7 @@ struct FileListView: NSViewRepresentable {
             }
             cell.label.alignment = column == .size ? .right : .left
             cell.label.lineBreakMode = column == .location ? .byTruncatingHead : .byTruncatingTail
-            cell.alphaValue = alpha
+            cell.alphaValue = isCut(item) ? 0.5 : 1
             return cell
         }
 

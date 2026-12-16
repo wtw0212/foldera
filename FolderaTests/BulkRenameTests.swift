@@ -82,15 +82,6 @@ struct BulkRenameTests {
         #expect(BulkRename.problems(for: [.init(url: file)], newNames: ["\n\t"]).count == 1)
     }
 
-    @Test func swapsNamesSafely() throws {
-        let fm = FileManager.default
-        let directory = try TestDirectory()
-        let a = try directory.file("a.txt", contents: "A"), b = try directory.file("b.txt", contents: "B")
-        try BulkRename.apply([(a, b), (b, a)])
-        #expect(try String(contentsOf: a, encoding: .utf8) == "B")
-        #expect(try String(contentsOf: b, encoding: .utf8) == "A")
-    }
-
     @Test func finalFailureRollsBackFinalizedNamesAndDependencies() throws {
         let fm = FileManager.default
         let directory = try TestDirectory()

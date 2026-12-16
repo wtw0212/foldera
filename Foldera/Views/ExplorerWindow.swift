@@ -298,7 +298,7 @@ private struct StatusBar: View {
                 separator
                 Text(L10n.format("items.selected", tab.selection.count))
                 if let size = selectedSize {
-                    Text(FileFormat.totalSize(size)).padding(.leading, 8)
+                    Text(size).padding(.leading, 8)
                 }
             }
             Spacer()
@@ -347,9 +347,8 @@ private struct StatusBar: View {
     }
 
     /// Explorer only shows a size when the selection is files only.
-    private var selectedSize: Int64? {
+    private var selectedSize: String? {
         let selected = tab.selectedItems
-        guard !selected.isEmpty, selected.allSatisfy({ !$0.isNavigable }) else { return nil }
-        return selected.reduce(0) { $0 + ($1.size ?? 0) }
+        return selected.contains(where: \.isNavigable) ? nil : selected.fileSize
     }
 }

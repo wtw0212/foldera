@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import Foldera
@@ -282,6 +283,62 @@ struct RandomizedTests {
         #expect(sources.allSatisfy { FileOperations.exists($0) == (kind == .copy) })
     }
 
+    /// Whatever the folder holds, is chosen (also things in it already) and is answered, on this Mac and on a server: every item
+    /// gets a name of its own, and only what the user agreed to is replaced, never an item that is chosen itself.
+    @Test(arguments: 0..<300)
+    func plannedTransfersNeverClash(seed: Int) async throws {
+        var random = Random(seed), answers = Random(seed + 1_000)
+        let directory = try TestDirectory(), folder = try directory.folder("to"), endpoint = uniqueEndpoint()
+        try FileManager.default.createSymbolicLink(at: directory.path("link"), withDestinationURL: folder)
+        let isRemote = random.chance(50), kind = random.pick([FileTransfer.Kind.copy, .move])
+        func location(_ path: String) -> URL { isRemote ? endpoint.url(path: directory.path(path).path) : directory.path(path) }
+        let names = ["r.pdf", "R.pdf", "r (2).pdf", "r - Copy.pdf", "x", "é", "e\u{301}"]
+        for name in names where random.chance(40) { try directory.file("to/" + name) }
+        let inside = try directory.names(in: "to").map { location("to/" + $0) }.filter { _ in random.chance(40) }
+        let outside = (0..<Int.random(in: 0...5, using: &random)).map { location("from\($0)/" + random.pick(names)) }
+        let sources = (inside + outside).shuffled(using: &random)
+        // The folder can be reached through a link too. On a server that isn't looked into.
+        let destination = location(isRemote ? "to" : random.pick(["to", "link"]))
+
+        var answer: ConflictResolver.Choice?, alerts = 0
+        let conflicts = ConflictResolver(kind: kind, destination: destination)
+        conflicts.ask = { _ in
+            let choices: [(NSApplication.ModalResponse, ConflictResolver.Choice)] = [
+                (.alertFirstButtonReturn, .replace), (.alertSecondButtonReturn, .keepBoth), (.alertThirdButtonReturn, .skip), (.cancel, .cancel),
+            ]
+            let choice = answers.pick(choices)
+            answer = choice.1
+            return choice.0
+        }
+        func planner(_ sources: [URL]) -> TransferPlanner? {
+            TransferPlanner(kind, sources, into: destination, conflicts: conflicts, alert: { _, _ in alerts += 1 }, uniqueURL: {
+                RemoteTransfers.child(destination, FileOperations.uniqueURL(named: $0, in: folder, copySuffix: $1, reserved: $2).lastPathComponent)
+            })
+        }
+        #expect(planner(sources + [location("")]) == nil && alerts == 1, "a folder can't go into itself")
+
+        var plan = try #require(planner(sources)), taken: Set<String> = []
+        for source in sources {
+            let name = RemoteTransfers.name(of: source), isInside = inside.contains(source)
+            answer = nil
+            let place: (destination: URL, replacesExisting: Bool)?
+            do {
+                place = try await plan.place(source, isTaken: FileOperations.exists(folder.appendingPathComponent(name)))
+            } catch is CopyEngine.Cancelled {
+                #expect(answer == .cancel)
+                return
+            }
+            #expect((place == nil) == (isInside && kind == .move || answer == .skip) && answer != .cancel)
+            guard let place else { continue }
+            let chosen = RemoteTransfers.name(of: place.destination), key = FileOperations.nameKey(chosen)
+            #expect(RemoteTransfers.parent(of: place.destination) == destination && taken.insert(key).inserted, "\(chosen) is used twice")
+            #expect(place.replacesExisting == (answer == .replace) && FileOperations.exists(folder.appendingPathComponent(chosen)) == place.replacesExisting)
+            let isChosenItself = inside.contains { FileOperations.nameKey(RemoteTransfers.name(of: $0)) == key }
+            #expect(!place.replacesExisting || !isChosenItself, "\(chosen) would be gone before its own turn")
+        }
+        #expect(alerts == 1)
+    }
+
     /// A round trip keeps everything but links to folders; deleting removes the tree, and nothing its links point to.
     @Test(arguments: 0..<40)
     func serverTreesRoundTripAndDeleteOnlyThemselves(seed: Int) async throws {
@@ -360,6 +417,48 @@ struct RandomizedTests {
         #expect(connections.journal.swaps.isEmpty && (failed || errors.errors.isEmpty))
         let left = try snapshot(remote.url).filter { $0.key.contains(".foldera-") }
         #expect(left.isEmpty || mayLeaveFolder && left.values.allSatisfy { $0 == "folder" }, "\(left)")
+    }
+
+    /// A replacement found half done in any state, also by connections that drop while they settle it: the item in place stays, or
+    /// else the old one returns. While it isn't clear which of the two to keep, nothing changes.
+    @Test(arguments: 0..<200)
+    func interruptedReplacementsAreSettledSafely(seed: Int) async throws {
+        var random = Random(seed)
+        let remote = try TestDirectory(), preferences = try TestPreferences(), endpoint = uniqueEndpoint(), server = FakeRemoteFileSystem()
+        let isUpload = random.chance(50), source = isUpload ? "to/.foldera-NEW.part/payload" : "from/data.txt"
+        let swap = PendingSwap(endpoint: endpoint, path: remote.path("to/data.txt").path, source: remote.path(source).path,
+                               backupDirectory: remote.path("to/.foldera-OLD.old").path, stagingDirectory: isUpload ? remote.path("to/.foldera-NEW.part").path : nil)
+        // Another client may have removed any part of it, or the whole folder.
+        let hasFolder = random.chance(85), hasTarget = hasFolder && random.chance(50), hasBackup = hasFolder && random.chance(60)
+        let hasSource = (hasFolder || !isUpload) && random.chance(50)
+        for (path, contents, exists) in [("to/data.txt", "in place", hasTarget), ("to/.foldera-OLD.old/payload", "old", hasBackup), (source, "new", hasSource)] {
+            if exists {
+                try remote.file(path, contents: contents)
+            } else if hasFolder, random.chance(50) {
+                try remote.folder((path as NSString).deletingLastPathComponent)
+            }
+        }
+        let before = try snapshot(remote.url)
+        SwapJournal(defaults: preferences.defaults).add(swap)
+
+        var drops = (0..<Int.random(in: 0...3, using: &random)).map { _ in
+            (step: random.pick(["list", "rename", "removeFile", "removeDirectory"]), after: Int.random(in: 0...3, using: &random), applied: random.chance(50))
+        }
+        let connections = RemoteConnections(connector: { _ in
+            if let drop = drops.popLast() { server.simulateConnectionDrop(drop.step, afterCalls: drop.after, applied: drop.applied) }
+            return server.reconnect()
+        }, journal: SwapJournal(defaults: preferences.defaults))
+        for _ in 0..<5 { _ = try? await connections.fileSystem(for: endpoint) }
+
+        let after = try snapshot(remote.url), left = SwapJournal(defaults: preferences.defaults).swaps
+        if hasTarget, hasBackup, hasSource {
+            #expect(after == before && left == [swap])
+            await #expect(throws: RemoteError.replacementConflict(swap.path, swap.backup)) { try await connections.perform(endpoint) { _ in } }
+        } else {
+            #expect(after["to/data.txt"] == (hasTarget ? "in place" : hasBackup ? "old" : nil) && left.isEmpty)
+            #expect(isUpload || after[source] == (hasSource ? "new" : nil), "what is moved belongs to the user")
+            #expect(!after.keys.contains { $0.contains(".foldera-") })
+        }
     }
 
     /// Whatever is typed, sorted, hidden or selected, commands act only on items on screen, in the order shown.

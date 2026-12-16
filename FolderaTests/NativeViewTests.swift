@@ -105,11 +105,11 @@ struct NativeViewTests {
 
     @Test func nameCellsSwitchEditingPropertiesAndTextCellsExposeTheirLabels() {
         let cell = NameCellView(frame: NSRect(x: 0, y: 0, width: 300, height: 30))
-        #expect(cell.textField === cell.label && cell.imageView === cell.iconView)
+        #expect(cell.textField === cell.nameLabel && cell.imageView === cell.iconView)
         for editing in [true, false] {
             cell.setEditing(editing)
-            #expect(cell.label.isEditable == editing && cell.label.isSelectable == editing)
-            #expect(cell.label.drawsBackground == editing && cell.label.isBordered == editing)
+            #expect(cell.nameLabel.isEditable == editing && cell.nameLabel.isSelectable == editing)
+            #expect(cell.nameLabel.drawsBackground == editing && cell.nameLabel.isBordered == editing)
         }
         let text = TextCellView(frame: .zero)
         #expect(text.textField === text.label && text.identifier == TextCellView.identifier)

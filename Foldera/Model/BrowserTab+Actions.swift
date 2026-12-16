@@ -10,6 +10,8 @@ extension BrowserTab {
     var canPaste: Bool { acceptsItems && clipboard.canPaste }
     /// Servers have no bulk rename.
     var canRename: Bool { hasSelection && !isRecent && !isInsideArchive && !(isRemote && selection.count > 1) }
+    /// For the menu item of `beginRename`.
+    var renameTitle: String { selection.count > 1 ? L10n.format("rename.items.menu", selection.count) : L10n.text("Rename") }
 
     /// Opens an item: folders navigate in place, everything else opens with its default app.
     func open(_ item: FileItem) {
@@ -374,23 +376,17 @@ extension BrowserTab {
     private func showSummary() {
         let location = url.archiveLocation?.displayPath ?? url.remoteEndpoint.map { "\($0.displayName):\(url.remotePath)" } ?? url.absoluteString
         let items = selectedItems
-        let size = items.compactMap(\.size).reduce(0, +)
         let alert = switch items.count {
-        case 0: NSAlert(title, detail: L10n.format("Location: %@", location))
-        case 1: NSAlert(items[0].name, detail: Self.details(of: items[0], location: location))
-        default: NSAlert(L10n.format("items.selected", items.count),
-                         detail: L10n.format("Size: %@", ByteCountFormatter.string(fromByteCount: size, countStyle: .file)))
+        case 0: NSAlert(title, detail: L10n.format("%@: %@", L10n.text("Location"), location))
+        case 1: NSAlert(items[0].name, detail: Self.details(of: items[0]))
+        default: NSAlert(L10n.format("items.selected", items.count), detail: items.fileSize.map { L10n.format("Size: %@", $0) } ?? "")
         }
         alert.runModal()
     }
 
-    static func details(of item: FileItem, location: String) -> String {
-        var lines = [L10n.format("Location: %@", location), L10n.format("Type: %@", item.localizedKind)]
-        if let size = item.size { lines.append(L10n.format("Size: %@", ByteCountFormatter.string(fromByteCount: size, countStyle: .file))) }
-        if let date = item.dateModified {
-            lines.append(L10n.format("Modified: %@", date.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened).locale(L10n.locale))))
-        }
-        return lines.joined(separator: "\n")
+    static func details(of item: FileItem) -> String {
+        let properties = [(L10n.text("Type"), item.localizedKind)] + item.properties()
+        return properties.filter { !$1.isEmpty }.map { L10n.format("%@: %@", $0, $1) }.joined(separator: "\n")
     }
 
     // MARK: Recent

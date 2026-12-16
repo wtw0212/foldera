@@ -55,8 +55,9 @@ struct ExplorerWindowModelTests {
         let secondary = try #require(model.secondaryTab)
         secondary.navigate(to: directory.url)
         model.focusedPane = .secondary
+        #expect(model.activeTab === secondary && model.otherTab === model.primaryTab)
         model.toggleDualPane()
-        #expect(model.focusedPane == .primary && model.otherTab == nil)
+        #expect(model.focusedPane == .primary && model.otherTab == nil && model.activeTab === model.primaryTab)
         model.toggleDualPane()
         #expect(model.secondaryTab === secondary && model.secondaryTab?.url == directory.url)
         #expect(model.activeTab === model.primaryTab)

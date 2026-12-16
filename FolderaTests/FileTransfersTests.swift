@@ -20,15 +20,6 @@ struct FileTransfersTests {
         #expect(fm.fileExists(atPath: directory.path("file.txt").path))
     }
 
-    @Test func moveRelocatesAndRecordsUndoInfo() async {
-        let source = directory.path("file.txt")
-        let result = await FileTransfers.shared.run(.move, [source], into: directory.path("dest"))
-        #expect(!fm.fileExists(atPath: source.path))
-        #expect(fm.fileExists(atPath: directory.path("dest/file.txt").path))
-        #expect(result.moved.count == 1)
-        #expect(result.moved.first?.from == source.normalizedFileURL)
-    }
-
     /// A link to the folder is still the same folder: no conflict with the item itself.
     @Test func aLinkToTheSameFolderCountsAsTheSameFolder() async throws {
         let directory = try TestDirectory()

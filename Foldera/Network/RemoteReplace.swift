@@ -5,14 +5,15 @@ import Foundation
 nonisolated struct PendingSwap: Codable, Hashable, Sendable {
     let endpoint: RemoteEndpoint
     let path: String
-    let backup: String
-    /// Foldera's own staging copy, deleted once settled. Nil when the new item is the user's (a move).
-    var staging: String?
-    /// The replacement source for both uploads and moves. Nil only in journals from older versions.
-    var source: String? = nil
-    /// Private directories acquired by successful, exclusive mkdir. Nil for records from older versions.
-    var backupDirectory: String? = nil
-    var stagingDirectory: String? = nil
+    /// The item that takes the old one's place.
+    let source: String
+    /// Private directories acquired by successful, exclusive mkdir. The staging one holds `source` when that is an upload;
+    /// nil when it is the user's own item (a move).
+    let backupDirectory: String
+    let stagingDirectory: String?
+
+    /// Where the old item waits.
+    var backup: String { RemotePath.join(backupDirectory, "payload") }
 }
 
 /// Replacements not yet settled, kept in the user defaults so they're finished after a relaunch too.
@@ -24,7 +25,7 @@ final class SwapJournal {
     /// With no defaults the journal lasts only as long as the app (unit tests).
     init(defaults: UserDefaults?) {
         self.defaults = defaults
-        swaps = defaults?.data(forKey: Self.key).flatMap { try? JSONDecoder().decode([PendingSwap].self, from: $0) } ?? []
+        swaps = defaults?.list(forKey: Self.key) ?? []
     }
 
     func add(_ swap: PendingSwap) {
@@ -38,7 +39,7 @@ final class SwapJournal {
     }
 
     private func persist() {
-        defaults?.set(try? JSONEncoder().encode(swaps), forKey: Self.key)
+        defaults?.setList(swaps, forKey: Self.key)
     }
 }
 
@@ -60,7 +61,7 @@ extension RemoteConnections {
             if let permissions = original?.permissions {
                 try await perform(endpoint) { try await $0.setPermissions(permissions & 0o7777, at: staging) }
             }
-            try await commit(staging, to: path, on: endpoint, replacing: true, isStaging: true, stagingDirectory: directory)
+            try await commit(staging, to: path, on: endpoint, replacing: true, stagingDirectory: directory)
         } catch {
             try? await discardTemporaryDirectory(directory, on: endpoint)
             throw error
@@ -74,7 +75,9 @@ extension RemoteConnections {
     /// the server is looked at again over a fresh connection: if `item` reached `path` the commit counts as
     /// done; otherwise the old item is renamed back. If both the source and a competing destination remain,
     /// the backup and source are retained in the journal until that conflict is resolved.
-    func commit(_ item: String, to path: String, on endpoint: RemoteEndpoint, replacing: Bool, isStaging: Bool, stagingDirectory: String? = nil) async throws {
+    ///
+    /// `stagingDirectory` holds `item` if that is an upload, and is deleted with it.
+    func commit(_ item: String, to path: String, on endpoint: RemoteEndpoint, replacing: Bool, stagingDirectory: String? = nil) async throws {
         // Moving the old directory aside must never consume the replacement source itself.
         if replacing, item != path, RemotePath.isWithin(item, path) {
             throw RemoteError.failed(L10n.format("“%@” can’t replace a folder that contains it.", RemotePath.name(of: item)))
@@ -82,9 +85,7 @@ extension RemoteConnections {
         var swap: PendingSwap?
         if replacing, try await read(endpoint, { try await $0.unfollowedEntry(at: path) }) != nil {
             let directory = try await reserveTemporaryDirectory(beside: path, suffix: "old", on: endpoint)
-            swap = PendingSwap(endpoint: endpoint, path: path, backup: RemotePath.join(directory, "payload"),
-                               staging: isStaging ? item : nil, source: item,
-                               backupDirectory: directory, stagingDirectory: stagingDirectory)
+            swap = PendingSwap(endpoint: endpoint, path: path, source: item, backupDirectory: directory, stagingDirectory: stagingDirectory)
         }
         if let swap {
             journal.add(swap)
@@ -112,7 +113,7 @@ extension RemoteConnections {
     }
 
     /// Restores the backup if the destination is absent, or deletes it only when the replacement source is
-    /// gone. A competing destination with a remaining (or unknown legacy) source keeps all recovery data.
+    /// gone. A competing destination with a remaining source keeps all recovery data.
     func settle(_ swap: PendingSwap) async throws {
         try await perform(swap.endpoint) { system in
             try await settle(swap, using: system)
@@ -120,26 +121,19 @@ extension RemoteConnections {
     }
 
     func settle(_ swap: PendingSwap, using system: any RemoteFileSystem) async throws {
-        let backupDirectoryExists = if let directory = swap.backupDirectory {
-            try await system.unfollowedEntry(at: directory) != nil
-        } else { true }
+        let backupDirectoryExists = try await system.unfollowedEntry(at: swap.backupDirectory) != nil
         if backupDirectoryExists, let backup = try await system.unfollowedEntry(at: swap.backup) {
             if try await system.unfollowedEntry(at: swap.path) == nil {
                 try await system.rename(swap.backup, to: swap.path)
             } else {
-                guard let source = swap.source ?? swap.staging,
-                      try await system.unfollowedEntry(at: source) == nil else {
+                guard try await system.unfollowedEntry(at: swap.source) == nil else {
                     throw RemoteError.replacementConflict(swap.path, swap.backup)
                 }
                 try await system.removeRecursively(backup)
             }
         }
-        if let directory = swap.stagingDirectory {
-            try await discardTemporaryDirectory(directory, using: system)
-        } else if let staging = swap.staging, let entry = try await system.unfollowedEntry(at: staging) {
-            try await system.removeRecursively(entry) // legacy staging lives directly beside the destination
-        }
-        if let directory = swap.backupDirectory, backupDirectoryExists { try await system.removeDirectory(directory) }
+        if let directory = swap.stagingDirectory { try await discardTemporaryDirectory(directory, using: system) }
+        if backupDirectoryExists { try await system.removeDirectory(swap.backupDirectory) }
         journal.remove(swap)
     }
 

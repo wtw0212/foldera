@@ -131,44 +131,20 @@ final class FileTransfers {
         if directory.isRemote || sources.contains(where: \.isRemote) {
             return await RemoteTransfers(transfers: self).run(kind, sources, into: directory)
         }
-        let empty = TransferResult()
-        if let source = sources.first(where: { FileOperations.contains($0, directory) }) {
-            Self.alert(
-                L10n.text("The destination folder is a subfolder of the source folder."),
-                detail: L10n.format(kind == .copy ? "“%@” can’t be copied into itself." : "“%@” can’t be moved into itself.", source.lastPathComponent)
-            )
-            return empty
-        }
+        guard var planner = TransferPlanner(kind, sources, into: directory, uniqueURL: {
+            FileOperations.uniqueURL(named: $0, in: directory, copySuffix: $1, reserved: $2)
+        }) else { return TransferResult() }
 
-        // Plan: pick destination names and ask about conflicts.
-        var plan: [PlanItem] = []
-        let conflicts = ConflictResolver(kind: kind, destination: directory)
-        // Search results can hold the same name from several folders; a later one must not replace an earlier one.
-        var reserved: Set<String> = []
-        for source in sources {
-            let sameFolder = FileOperations.isSameDirectory(source.deletingLastPathComponent(), directory)
-            if sameFolder && kind == .move { continue }
-            var destination = directory.appendingPathComponent(source.lastPathComponent)
-            var replaceExisting = false
-            if sameFolder {
-                destination = FileOperations.uniqueURL(named: source.lastPathComponent, in: directory, copySuffix: true, reserved: reserved)
-            } else if reserved.contains(FileOperations.nameKey(source.lastPathComponent)) {
-                destination = FileOperations.uniqueURL(named: source.lastPathComponent, in: directory, reserved: reserved)
-            } else if FileOperations.exists(destination) {
-                switch conflicts.resolve(name: source.lastPathComponent, remaining: sources.count) {
-                case .replace: replaceExisting = true
-                case .keepBoth: destination = FileOperations.uniqueURL(named: source.lastPathComponent, in: directory, reserved: reserved)
-                case .skip: continue
-                case .cancel: return TransferResult(error: CopyEngine.Cancelled())
-                }
-            }
-            reserved.insert(FileOperations.nameKey(destination.lastPathComponent))
-            plan.append(Self.planItem(kind, source: source, destination: destination, replaceExisting: replaceExisting))
-        }
-        guard !plan.isEmpty else { return empty }
-
-        let transfer = FileTransfer(kind: kind, itemCount: plan.count, source: sources[0].deletingLastPathComponent(), destination: directory)
         do {
+            var plan: [PlanItem] = []
+            for source in sources where !planner.staysPut(source) {
+                let isTaken = FileOperations.exists(directory.appendingPathComponent(source.lastPathComponent))
+                guard let place = try await planner.place(source, isTaken: isTaken) else { continue }
+                plan.append(Self.planItem(kind, source: source, destination: place.destination, replaceExisting: place.replacesExisting))
+            }
+            guard !plan.isEmpty else { return TransferResult() }
+
+            let transfer = FileTransfer(kind: kind, itemCount: plan.count, source: sources[0].deletingLastPathComponent(), destination: directory)
             let result = try await track(transfer, preparing: { [plan] progress in
                 try Self.totalBytes(plan, progress: progress)
             }) { [plan] progress in
@@ -264,6 +240,76 @@ final class FileTransfers {
 
     static func alert(_ message: String, detail: String) {
         NSAlert(message, detail: detail).runModal()
+    }
+}
+
+/// Picks where each item of one copy or move goes, the same way on this Mac and on a server.
+struct TransferPlanner {
+    /// Finds a free URL in the folder for a name. `reserved` holds the keys (see `FileOperations.nameKey`) of more names to avoid.
+    typealias UniqueURL = (_ name: String, _ copySuffix: Bool, _ reserved: Set<String>) async throws -> URL
+
+    let kind: FileTransfer.Kind
+    private let directory: URL
+    private let itemCount: Int
+    private let conflicts: ConflictResolver
+    private let uniqueURL: UniqueURL
+    /// The sources that are in the folder already.
+    private let itemsInFolder: Set<URL>
+    /// Search results can hold the same name from several folders: a later one must not replace an earlier one, nor any of them
+    /// one that is in the folder already, which may not have had its turn.
+    private var reserved: Set<String>
+
+    /// Nil, once the user has been told, when the folder is one of `sources` or inside one: that can't go into itself.
+    init?(
+        _ kind: FileTransfer.Kind, _ sources: [URL], into directory: URL, conflicts: ConflictResolver? = nil,
+        alert: (String, String) -> Void = { FileTransfers.alert($0, detail: $1) }, uniqueURL: @escaping UniqueURL
+    ) {
+        if let source = sources.first(where: { RemoteTransfers.contains($0, directory) }) {
+            alert(
+                L10n.text("The destination folder is a subfolder of the source folder."),
+                L10n.format(kind == .copy ? "“%@” can’t be copied into itself." : "“%@” can’t be moved into itself.", RemoteTransfers.name(of: source))
+            )
+            return nil
+        }
+        self.kind = kind
+        self.directory = directory
+        itemCount = sources.count
+        self.conflicts = conflicts ?? ConflictResolver(kind: kind, destination: directory)
+        self.uniqueURL = uniqueURL
+        // Looked up once for each folder the items are in, as most share one.
+        let sameFolders = Set(sources.map(RemoteTransfers.parent)).filter { Self.isSame($0, directory) }
+        itemsInFolder = Set(sources.filter { sameFolders.contains(RemoteTransfers.parent(of: $0)) })
+        reserved = Set(itemsInFolder.map { FileOperations.nameKey(RemoteTransfers.name(of: $0)) })
+    }
+
+    /// Moving an item to the folder it is in does nothing.
+    func staysPut(_ source: URL) -> Bool { kind == .move && itemsInFolder.contains(source) }
+
+    /// Where `source` goes, and whether it replaces what is there. Nil when it stays put or the user skips it.
+    /// `isTaken` tells whether the folder has an item with its name.
+    mutating func place(_ source: URL, isTaken: Bool) async throws -> (destination: URL, replacesExisting: Bool)? {
+        guard !staysPut(source) else { return nil }
+        let name = RemoteTransfers.name(of: source)
+        var destination = RemoteTransfers.child(directory, name), replacesExisting = false
+        if itemsInFolder.contains(source) {
+            destination = try await uniqueURL(name, true, reserved)
+        } else if reserved.contains(FileOperations.nameKey(name)) {
+            destination = try await uniqueURL(name, false, reserved)
+        } else if isTaken {
+            switch conflicts.resolve(name: name, remaining: itemCount) {
+            case .replace: replacesExisting = true
+            case .keepBoth: destination = try await uniqueURL(name, false, reserved)
+            case .skip: return nil
+            case .cancel: throw CopyEngine.Cancelled()
+            }
+        }
+        reserved.insert(FileOperations.nameKey(RemoteTransfers.name(of: destination)))
+        return (destination, replacesExisting)
+    }
+
+    /// On this Mac the disk decides: a folder reached through a link is still the same one.
+    private static func isSame(_ folder: URL, _ directory: URL) -> Bool {
+        folder.isFileURL && directory.isFileURL ? FileOperations.isSameDirectory(folder, directory) : folder == directory
     }
 }
 

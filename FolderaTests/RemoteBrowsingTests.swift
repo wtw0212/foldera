@@ -175,11 +175,30 @@ struct RemoteBrowsingTests {
                 == "ssh -t -p 2222 -i '/k/id' -- 'me@h' 'cd '\\''/srv/it'\\''\\'\\'''\\''s'\\'' && exec \"$SHELL\" -l'")
         #expect(BrowserTab.sshCommand(for: RemoteEndpoint(host: "h", username: "me"), path: "/", site: nil).hasPrefix("ssh -t -- 'me@h'"))
         let item = FileItem(remote: RemoteEntry(path: "/srv/a.txt", isDirectory: false, isSymlink: false, size: 2048, modified: Date(), permissions: nil), endpoint: endpoint)
-        let details = BrowserTab.details(of: item, location: "me@h:2222:/srv")
-        #expect(details.contains("me@h:2222:/srv") && details.split(separator: "\n").count == 4)
+        let details = BrowserTab.details(of: item)
+        #expect(details.contains("me@h:2222:/srv") && details.contains(FileFormat.totalSize(2048)) && details.split(separator: "\n").count == 4)
         #expect(FileFormat.location(of: item.url) == "me@h:2222:/srv")
         #expect(FileIcons.icon(forPath: endpoint.root) === FileIcons.icon(forPath: BrowserTab.networkURL) || true)
         #expect(!Thumbnails.showsPreview(item))
+    }
+
+    @Test(arguments: ["-oProxyCommand=touch marker", "-Fprofile", "-iidentity"])
+    func sshDestinationIsNeverConsumedAsAnOption(_ username: String) throws {
+        let endpoint = RemoteEndpoint(host: "127.0.0.1", username: username)
+        let generated = BrowserTab.sshCommand(for: endpoint, path: "/", site: nil)
+        // -G validates/parses the actual generated command without connecting or running ProxyCommand.
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        process.arguments = ["-c", "/usr/bin/ssh -G -F none " + generated.dropFirst(4)]
+        let error = Pipe()
+        process.standardError = error
+        process.standardOutput = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+        try process.run()
+        let data = error.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        #expect(process.terminationStatus == 255)
+        #expect(String(decoding: data, as: UTF8.self).contains("remote username contains invalid characters"))
     }
 
     @Test func openingAServerFileEditsATemporaryCopy() async throws {

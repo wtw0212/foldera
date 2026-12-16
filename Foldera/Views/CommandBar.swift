@@ -16,10 +16,8 @@ struct CommandBar: View {
     var body: some View {
         HStack(spacing: 2) {
             MenuButton(help: L10n.text("Create a new item in the current location")) {
-                let menu = NSMenu()
-                menu.add(L10n.text("Folder"), symbol: "folder") { tab.newFolder() }
-                menu.addSeparator()
-                menu.add(L10n.text("Text Document"), symbol: "doc.text") { tab.newTextDocument() }
+                let menu = ContextMenus.newMenu(tab: tab)
+                menu.insertItem(.separator(), at: 1) // sets folders apart, as Explorer's command bar does
                 return menu
             } label: {
                 labeled(L10n.text("New"), symbol: "add_circle_filled", tint: Theme.accent.swiftUI, dropdown: true)

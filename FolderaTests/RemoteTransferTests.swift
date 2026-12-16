@@ -34,6 +34,8 @@ struct RemoteTransferTests {
 
     nonisolated enum Direction: CaseIterable, Sendable { case upload, download, betweenServers }
     nonisolated enum ReplacementKind: CaseIterable, Sendable { case edit, copy, move }
+    /// How the rename that puts the new item in place goes, after the one that moved the old item aside.
+    nonisolated enum FinalRename: CaseIterable, Sendable { case works, refused, connectionDropped, replyLost }
 
     private func transfers(choice: NSApplication.ModalResponse = .alertSecondButtonReturn, alerts: ((String) -> Void)? = nil) -> RemoteTransfers {
         var transfers = RemoteTransfers(transfers: .shared)
@@ -44,6 +46,18 @@ struct RemoteTransferTests {
         }
         transfers.alert = { message, _ in alerts?(message) }
         return transfers
+    }
+
+    /// Puts `source` in place of `target` on the server as `kind` does. A move takes it from the same server.
+    private func replace(_ target: URL, with source: URL, by kind: ReplacementKind, _ connections: RemoteConnections) async -> TransferResult {
+        if kind == .edit {
+            do { try await connections.upload(source, replacing: target.path, on: endpoint) { _ in } } catch { return TransferResult(error: error) }
+            return TransferResult()
+        }
+        var transfers = transfers(choice: .alertFirstButtonReturn)
+        transfers.connections = connections
+        let item = kind == .move ? endpoint.url(path: source.path) : source
+        return await transfers.run(kind == .move ? .move : .copy, [item], into: endpoint.url(path: target.deletingLastPathComponent().path))
     }
 
     @Test(arguments: [UInt32(0o600), 0o755])
@@ -210,6 +224,17 @@ struct RemoteTransferTests {
         #expect(try String(contentsOf: remote.path("report (2).pdf"), encoding: .utf8) == "B")
     }
 
+    /// The Recent page shows items of this Mac and of servers together. One that is in the folder already stays there, also when
+    /// the folder is reached through a link: "Replace" would put it in the Trash.
+    @Test func itemsAlreadyInTheFolderStayWhenMovedWithServerItems() async throws {
+        let file = try local.file("folder/mine.txt", contents: "mine"), theirs = try remote.file("theirs.txt", contents: "theirs")
+        let link = local.path("link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: local.path("folder"))
+        let result = await transfers(choice: .alertFirstButtonReturn).run(.move, [file, endpoint.url(path: theirs.path)], into: link)
+        #expect(result.error == nil && errors.errors.isEmpty && result.results == [link.appendingPathComponent("theirs.txt")])
+        #expect(FileOperations.exists(file) && !FileOperations.exists(theirs))
+    }
+
     @Test func downloadsReuseDirectoryListingMetadata() async throws {
         for index in 0..<12 { try source.file("tree/file-\(index).txt", contents: "data") }
         let result = await transfers().run(.copy, [endpoint.url(path: source.path("tree").path)], into: destination.url)
@@ -294,38 +319,25 @@ struct RemoteTransferTests {
         await connections.disconnect(server.endpoint)
     }
 
+    /// A copy leaves them out and goes on with the other items; a move stops before it changes anything.
     @Test(arguments: Direction.allCases, [false, true])
     func directDirectoryLinksAreRejectedOrOmitted(_ direction: Direction, moving: Bool) async throws {
         try linked.file("data.txt", contents: "linked data")
-        let link = source.path("shortcut")
+        let link = source.path("shortcut"), file = try source.file("file.txt", contents: "keep")
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: linked.url)
         try destination.file("shortcut/original.txt", contents: "original")
-        let sourceURL = direction == .upload ? link : endpoint.url(path: link.path)
-        let destinationURL = folder(direction)
-
-        let result = await transfers(choice: .alertFirstButtonReturn).run(moving ? .move : .copy, [sourceURL], into: destinationURL)
-        #expect((result.error != nil) == moving && errors.errors.count == (moving ? 1 : 0))
-        #expect(result.results.isEmpty && result.completedSources.isEmpty && result.consumedCutSources.isEmpty)
-        #expect(try FileManager.default.destinationOfSymbolicLink(atPath: link.path) == linked.url.path)
-        #expect(try String(contentsOf: linked.path("data.txt"), encoding: .utf8) == "linked data")
-        #expect(try String(contentsOf: destination.path("shortcut/original.txt"), encoding: .utf8) == "original")
-        #expect(try FileManager.default.contentsOfDirectory(atPath: destination.url.path) == ["shortcut"])
-        #expect(!server.operations.contains("download") && !server.operations.contains("upload"))
-        #expect(!otherServer.operations.contains("upload"), "a rejected or omitted link never starts copying")
-    }
-
-    @Test(arguments: Direction.allCases)
-    func copiesOmitSelectedDirectoryLinksButContinueWithOtherItems(_ direction: Direction) async throws {
-        let link = source.path("shortcut")
-        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: linked.url)
-        let file = try source.file("file.txt", contents: "keep")
         let sources = direction == .upload ? [link, file] : [link, file].map { endpoint.url(path: $0.path) }
-        let destinationURL = folder(direction)
 
-        let result = await transfers().run(.copy, sources, into: destinationURL)
-        #expect(result.error == nil && errors.errors.isEmpty && result.results == [RemoteTransfers.child(destinationURL, "file.txt")])
-        #expect(try FileManager.default.contentsOfDirectory(atPath: destination.url.path) == ["file.txt"])
-        #expect(try String(contentsOf: destination.path("file.txt"), encoding: .utf8) == "keep")
+        let result = await transfers(choice: .alertFirstButtonReturn).run(moving ? .move : .copy, sources, into: folder(direction))
+        #expect((result.error != nil) == moving && errors.errors.count == (moving ? 1 : 0))
+        #expect(result.results == (moving ? [] : [RemoteTransfers.child(folder(direction), "file.txt")]))
+        #expect(result.completedSources.isEmpty && result.consumedCutSources.isEmpty)
+        #expect(try FileManager.default.destinationOfSymbolicLink(atPath: link.path) == linked.url.path)
+        #expect(try linked.text("data.txt") == "linked data" && source.text("file.txt") == "keep")
+        #expect(try destination.names() == (moving ? ["shortcut"] : ["file.txt", "shortcut"]))
+        #expect(try destination.names(in: "shortcut") == ["original.txt"] && destination.text("shortcut/original.txt") == "original")
+        if moving { #expect(!(server.operations + otherServer.operations).contains { ["download", "upload"].contains($0) }) }
+        else { #expect(try destination.text("file.txt") == "keep") }
     }
 
     @Test func sameServerCopiesOmitDirectoryLinksButMovesRenameThem() async throws {
@@ -423,73 +435,42 @@ struct RemoteTransferTests {
         #expect(counter.total == 15 && progress.completedBytes == 15)
     }
 
-    @Test func failedTransfersLeaveNoPartialItemsAndKeepWhatTheyWouldReplace() async throws {
-        let file = try local.file("data.bin", contents: String(repeating: "x", count: 1_000))
-        try remote.file("data.bin", contents: "original")
-        let folder = endpoint.url(path: remote.url.path)
+    @Test(arguments: Direction.allCases, [false, true])
+    func failedTransfersLeaveNoPartialItemsAndKeepWhatTheyWouldReplace(_ direction: Direction, moving: Bool) async throws {
+        for name in ["a", "b"] { try source.file("tree/\(name).txt", contents: "new") }
+        try destination.file("tree/a.txt", contents: "original")
+        let tree = direction == .upload ? source.path("tree") : endpoint.url(path: source.path("tree").path)
+        let failing = direction == .betweenServers ? otherServer : server
+        failing.failPartway(direction == .download ? "download" : "upload", with: RemoteError.failed("connection lost"))
 
-        server.failPartway("upload", with: RemoteError.failed("connection lost"))
-        let upload = await transfers(choice: .alertFirstButtonReturn).run(.copy, [file], into: folder)
-        #expect(upload.error != nil && errors.errors.count == 1)
-        #expect(try String(contentsOf: remote.path("data.bin"), encoding: .utf8) == "original", "Replace keeps the original until the copy is complete")
-        #expect(try FileManager.default.contentsOfDirectory(atPath: remote.url.path) == ["data.bin"], "no staging file is left")
-
-        server.failPartway("download", with: RemoteError.failed("connection lost"))
-        let downloads = try TestDirectory()
-        let download = await transfers().run(.copy, [endpoint.url(path: remote.path("data.bin").path)], into: downloads.url)
-        #expect(download.error != nil && download.results.isEmpty)
-        #expect(try FileManager.default.contentsOfDirectory(atPath: downloads.url.path).isEmpty)
-
-        try remote.file("tree/a.txt"); try remote.file("tree/b.txt")
-        server.failPartway("download", with: RemoteError.failed("connection lost"))
-        _ = await transfers().run(.move, [endpoint.url(path: remote.path("tree").path)], into: downloads.url)
-        #expect(try FileManager.default.contentsOfDirectory(atPath: downloads.url.path).isEmpty, "a half-copied folder is removed")
-        #expect(FileManager.default.fileExists(atPath: remote.path("tree/b.txt").path), "a failed move keeps its source")
-
-        let replaced = await transfers(choice: .alertFirstButtonReturn).run(.copy, [file], into: folder)
-        #expect(replaced.error == nil)
-        #expect(try Data(contentsOf: remote.path("data.bin")).count == 1_000)
-        let staging = try await transfers().stagingURL(for: endpoint.url(path: remote.path("x.txt").path))
-        let stagingDirectory = staging.deletingLastPathComponent()
-        #expect(staging.lastPathComponent == "payload")
-        #expect(stagingDirectory.lastPathComponent.hasPrefix(".foldera-") && stagingDirectory.lastPathComponent.hasSuffix(".part"))
+        let result = await transfers(choice: .alertFirstButtonReturn).run(moving ? .move : .copy, [tree], into: folder(direction))
+        #expect(result.error != nil && result.results.isEmpty && result.completedSources.isEmpty && errors.errors.count == 1)
+        #expect(try destination.names() == ["tree"], "no staging is left")
+        #expect(try destination.names(in: "tree") == ["a.txt"] && destination.text("tree/a.txt") == "original")
+        #expect(try source.names(in: "tree") == ["a.txt", "b.txt"], "a failed move keeps its source")
     }
 
-    @Test func replacingNeverLosesTheOriginalWhenTheFinalRenameFails() async throws {
-        let file = try local.file("data.txt", contents: "new")
-        try remote.file("data.txt", contents: "original")
-        let folder = endpoint.url(path: remote.url.path)
-        func leftovers() throws -> [String] { try FileManager.default.contentsOfDirectory(atPath: remote.url.path).sorted() }
-
-        // Upload + Replace: original → backup succeeds, staging → final fails.
-        server.fail("rename", with: RemoteError.failed("connection lost"), afterCalls: 1)
-        let upload = await transfers(choice: .alertFirstButtonReturn).run(.copy, [file], into: folder)
-        #expect(upload.error != nil && errors.errors.count == 1)
-        #expect(try String(contentsOf: remote.path("data.txt"), encoding: .utf8) == "original")
-        #expect(try leftovers() == ["data.txt"], "no staging or backup is left behind")
-
-        // Same-server move + Replace.
-        try remote.file("other/data.txt", contents: "moved")
-        server.fail("rename", with: RemoteError.failed("connection lost"), afterCalls: 1)
-        let move = await transfers(choice: .alertFirstButtonReturn).run(.move, [endpoint.url(path: remote.path("other/data.txt").path)], into: folder)
-        #expect(move.error != nil && move.completedSources.isEmpty)
-        #expect(try String(contentsOf: remote.path("data.txt"), encoding: .utf8) == "original")
-        #expect(try String(contentsOf: remote.path("other/data.txt"), encoding: .utf8) == "moved")
-        #expect(try leftovers() == ["data.txt", "other"])
-
-        // Edits: the server copy survives a failed swap too.
-        server.fail("rename", with: RemoteError.failed("connection lost"), afterCalls: 1)
-        await #expect(throws: RemoteError.failed("connection lost")) {
-            try await RemoteConnections.shared.upload(file, replacing: remote.path("data.txt").path, on: endpoint) { _ in }
+    /// A dropped connection may lose a rename's reply after the server carried it out. Foldera reconnects, looks, and either
+    /// finishes the replacement or puts the original back.
+    @Test(arguments: ReplacementKind.allCases, FinalRename.allCases)
+    func replacementsAreFinishedOrPutTheOriginalBack(kind: ReplacementKind, finalRename: FinalRename) async throws {
+        let target = try remote.file("data.txt", contents: "original")
+        let item = try (kind == .move ? source : local).file("data.txt", contents: "new")
+        switch finalRename {
+        case .works: break
+        case .refused: server.fail("rename", with: RemoteError.failed("refused"), afterCalls: 1)
+        case .connectionDropped: server.simulateConnectionDrop("rename", afterCalls: 1, applied: false)
+        case .replyLost: server.simulateConnectionDrop("rename", afterCalls: 1, applied: true)
         }
-        #expect(try String(contentsOf: remote.path("data.txt"), encoding: .utf8) == "original")
-        #expect(try leftovers() == ["data.txt", "other"])
-
-        // And when nothing fails, the old item is gone and the new one is in place.
-        let replaced = await transfers(choice: .alertFirstButtonReturn).run(.move, [endpoint.url(path: remote.path("other/data.txt").path)], into: folder)
-        #expect(replaced.error == nil && replaced.completedSources == [endpoint.url(path: remote.path("other/data.txt").path)])
-        #expect(try String(contentsOf: remote.path("data.txt"), encoding: .utf8) == "moved")
-        #expect(try leftovers() == ["data.txt", "other"])
+        let connections = RemoteConnections { _ in server.reconnect() }
+        let result = await replace(target, with: item, by: kind, connections)
+        let isReplaced = finalRename == .works || finalRename == .replyLost
+        #expect((result.error == nil) == isReplaced && errors.errors.count == (isReplaced || kind == .edit ? 0 : 1))
+        #expect(try remote.text("data.txt") == (isReplaced ? "new" : "original"))
+        #expect(try remote.names() == ["data.txt"] && connections.journal.swaps.isEmpty, "no staging or backup is left behind")
+        let isMoved = kind == .move && isReplaced
+        #expect(FileOperations.exists(item) != isMoved)
+        #expect(result.completedSources == (isMoved ? [endpoint.url(path: item.path)] : []), "Cut → Paste forgets only what has moved")
     }
 
     @Test func cutAndPasteWithAServerClearsTheClipboardAndDropsRefreshTheFolder() async throws {
@@ -516,8 +497,7 @@ struct RemoteTransferTests {
     func destinationRacesPreserveAllCopiesAndJournal(kind: ReplacementKind) async throws {
         let preferences = try TestPreferences()
         let target = try remote.file("data.txt", contents: "original")
-        let localSource = try local.file("data.txt", contents: "replacement")
-        let moveSource = try remote.file("source/data.txt", contents: "replacement")
+        let item = try (kind == .move ? source : local).file("data.txt", contents: "replacement")
         let backup = remote.path(".foldera-BACKUP.old/payload")
         let server = FakeRemoteFileSystem(beforeRename: { path, destination in
             if destination == target.path, !RemotePath.parent(of: path).hasSuffix(".old") {
@@ -527,33 +507,21 @@ struct RemoteTransferTests {
         let journal = SwapJournal(defaults: preferences.defaults)
         let connections = RemoteConnections(connector: { _ in server.reconnect() }, journal: journal)
         connections.uniqueToken = { "BACKUP" }
-        var failure: Error?
-        if kind == .edit {
-            do {
-                try await connections.upload(localSource, replacing: target.path, on: endpoint) { _ in }
-            } catch { failure = error }
-        } else {
-            var transfer = transfers(choice: .alertFirstButtonReturn)
-            transfer.connections = connections
-            let source = kind == .move ? endpoint.url(path: moveSource.path) : localSource
-            let result = await transfer.run(kind == .move ? .move : .copy, [source], into: endpoint.url(path: remote.url.path))
-            failure = result.error
-            #expect(result.results.isEmpty && result.completedSources.isEmpty && result.consumedCutSources.isEmpty)
-            #expect(errors.errors.count == 1)
+        let result = await replace(target, with: item, by: kind, connections)
+        #expect(result.error as? RemoteError == .replacementConflict(target.path, backup.path))
+        #expect(result.results.isEmpty && result.completedSources.isEmpty && result.consumedCutSources.isEmpty)
+        #expect(errors.errors.count == (kind == .edit ? 0 : 1))
+        let staging = kind == .move ? nil : remote.path(".foldera-BACKUP.part").path
+        let pending = PendingSwap(endpoint: endpoint, path: target.path, source: staging.map { RemotePath.join($0, "payload") } ?? item.path,
+                                  backupDirectory: backup.deletingLastPathComponent().path, stagingDirectory: staging)
+        #expect(journal.swaps == [pending], "an unresolved conflict must retain its recovery record")
+        func expectAllCopies() throws {
+            #expect(try remote.text("data.txt") == "other client's data")
+            #expect(try String(contentsOf: backup, encoding: .utf8) == "original", "the original must survive the failed final rename")
+            #expect(try String(contentsOfFile: pending.source, encoding: .utf8) == "replacement")
+            #expect(try String(contentsOf: item, encoding: .utf8) == "replacement")
         }
-        #expect(failure != nil)
-        #expect(try String(contentsOf: target, encoding: .utf8) == "other client's data")
-        #expect(try String(contentsOf: localSource, encoding: .utf8) == "replacement")
-        #expect(try String(contentsOf: moveSource, encoding: .utf8) == "replacement")
-        #expect(FileOperations.exists(backup), "the original must survive the failed final rename")
-        if FileOperations.exists(backup) { #expect(try String(contentsOf: backup, encoding: .utf8) == "original") }
-        #expect(journal.swaps.count == 1, "an unresolved conflict must retain its recovery record")
-        #expect(failure as? RemoteError == .replacementConflict(target.path, backup.path))
-        let pending = try #require(journal.swaps.first)
-        let source = try #require(pending.source)
-        #expect(try String(contentsOfFile: source, encoding: .utf8) == "replacement")
-        #expect(source == (kind == .move ? moveSource.path : remote.path(".foldera-BACKUP.part/payload").path))
-        #expect((pending.staging == nil) == (kind == .move))
+        try expectAllCopies()
 
         // Reopening the journal must preserve the source evidence and block mutations until resolved.
         let reopened = SwapJournal(defaults: preferences.defaults)
@@ -564,90 +532,13 @@ struct RemoteTransferTests {
             try await restored.perform(endpoint) { _ in mutations += 1 }
         }
         #expect(mutations == 0 && reopened.swaps == [pending])
-        #expect(try String(contentsOf: backup, encoding: .utf8) == "original")
-        #expect(try String(contentsOfFile: source, encoding: .utf8) == "replacement")
-        #expect(try String(contentsOf: target, encoding: .utf8) == "other client's data")
+        try expectAllCopies()
 
         // Once the other client removes its destination, recovery restores the original safely.
         try FileManager.default.removeItem(at: target)
         _ = try await restored.fileSystem(for: endpoint)
-        #expect(try String(contentsOf: target, encoding: .utf8) == "original")
-        #expect(try String(contentsOf: moveSource, encoding: .utf8) == "replacement")
-        #expect(!FileOperations.exists(backup.deletingLastPathComponent()))
-        if let directory = pending.stagingDirectory { #expect(!FileOperations.exists(URL(fileURLWithPath: directory))) }
-        #expect(SwapJournal(defaults: preferences.defaults).swaps.isEmpty)
-    }
-
-    /// A dropped connection may lose a rename's reply after the server carried it out. Foldera reconnects,
-    /// looks, and either finishes the replace or puts the original back.
-    @Test func replacingRecoversFromDroppedConnections() async throws {
-        let server = FakeRemoteFileSystem()
-        let connections = RemoteConnections { _ in server.reconnect() }
-        connections.install(server, for: endpoint)
-        var transfers = transfers(choice: .alertFirstButtonReturn)
-        transfers.connections = connections
-        let folder = endpoint.url(path: remote.url.path)
-        let target = remote.path("data.txt")
-        func contents() throws -> String { try String(contentsOf: target, encoding: .utf8) }
-        func leftovers() throws -> [String] { try FileManager.default.contentsOfDirectory(atPath: remote.url.path).sorted() }
-        try remote.file("data.txt", contents: "original")
-
-        // The final rename never happens: the original is restored over a new connection.
-        let file = try local.file("data.txt", contents: "new")
-        server.simulateConnectionDrop("rename", afterCalls: 1, applied: false)
-        let failed = await transfers.run(.copy, [file], into: folder)
-        #expect(failed.error != nil && errors.errors.count == 1)
-        #expect(try contents() == "original")
-        #expect(try leftovers() == ["data.txt"])
-
-        // The final rename happens but its reply is lost: the replace is finished, not reported as failed.
-        server.simulateConnectionDrop("rename", afterCalls: 1, applied: true)
-        let lost = await transfers.run(.copy, [file], into: folder)
-        #expect(lost.error == nil && errors.errors.count == 1)
-        #expect(try contents() == "new")
-        #expect(try leftovers() == ["data.txt"])
-
-        // A move whose reply is lost still counts as moved, so Cut → Paste forgets the source.
-        let source = try remote.file("other/data.txt", contents: "moved")
-        server.simulateConnectionDrop("rename", afterCalls: 1, applied: true)
-        let moved = await transfers.run(.move, [endpoint.url(path: source.path)], into: folder)
-        #expect(moved.error == nil && moved.completedSources == [endpoint.url(path: source.path)])
-        #expect(try contents() == "moved")
-        #expect(try leftovers() == ["data.txt", "other"])
-
-        // Edits: the backup's deletion is lost, so it's settled on the next connection.
-        let edit = try local.file("edit.txt", contents: "edited")
-        server.simulateConnectionDrop("removeFile", applied: false)
-        try await connections.upload(edit, replacing: target.path, on: endpoint) { _ in }
-        #expect(try contents() == "edited")
-        #expect(connections.journal.swaps.count == 1)
-        let pending = try #require(connections.journal.swaps.first)
-        #expect(try String(contentsOfFile: pending.backup, encoding: .utf8) == "moved", "the complete backup is still there")
-        _ = try await connections.fileSystem(for: endpoint)
-        #expect(connections.journal.swaps.isEmpty)
-        #expect(try leftovers() == ["data.txt", "other"])
-
-        // When the server can't be reached again at all, the swap waits in the journal and the
-        // original comes back once it can.
-        let unreachable = RemoteConnections { _ in throw RemoteError.notConnected(endpoint.displayName) }
-        unreachable.install(server, for: endpoint)
-        server.simulateConnectionDrop("rename", afterCalls: 1, applied: false)
-        await #expect(throws: RemoteError.self) { try await unreachable.upload(edit, replacing: target.path, on: endpoint) { _ in } }
-        #expect(!FileManager.default.fileExists(atPath: target.path) && unreachable.journal.swaps.count == 1)
-        unreachable.install(server.reconnect(), for: endpoint)
-        _ = try await unreachable.fileSystem(for: endpoint)
-        #expect(try contents() == "edited")
-        #expect(try leftovers() == ["data.txt", "other"])
-        #expect(unreachable.journal.swaps.isEmpty)
-    }
-
-    @Test func swapJournalPersistsAcrossLaunches() throws {
-        let preferences = try TestPreferences()
-        let swap = PendingSwap(endpoint: uniqueEndpoint(), path: "/a", backup: "/.a.old", staging: nil)
-        SwapJournal(defaults: preferences.defaults).add(swap)
-        let reopened = SwapJournal(defaults: preferences.defaults)
-        #expect(reopened.swaps == [swap])
-        reopened.remove(swap)
+        #expect(try remote.text("data.txt") == "original" && remote.names() == ["data.txt"])
+        #expect(try String(contentsOf: item, encoding: .utf8) == "replacement")
         #expect(SwapJournal(defaults: preferences.defaults).swaps.isEmpty)
     }
 

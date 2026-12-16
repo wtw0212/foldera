@@ -10,17 +10,19 @@ struct RemoteConnectionsTests {
     private let directory: TestDirectory, local: TestDirectory
     private let journal = SwapJournal(defaults: nil)
     private var path: URL { directory.path("data.txt") }
-    private var backup: URL { directory.path(".data.old") }
+    private var backup: URL { directory.path(".foldera-INTERRUPTED.old/payload") }
 
     init() throws {
         directory = try TestDirectory()
         local = try TestDirectory()
     }
 
-    /// Leaves a replacement of `path` that stopped once the original had become `backup`. It isn't in the journal yet.
-    private func interruptedSwap(source: URL? = nil) throws -> PendingSwap {
-        try directory.file(".data.old", contents: "original")
-        return PendingSwap(endpoint: endpoint, path: path.path, backup: backup.path, staging: nil, source: source?.path)
+    /// Leaves a replacement of `path` by "replacement.txt" that stopped once the original had become `backup`. It isn't in the
+    /// journal yet.
+    private func interruptedSwap() throws -> PendingSwap {
+        try directory.file(".foldera-INTERRUPTED.old/payload", contents: "original")
+        return PendingSwap(endpoint: endpoint, path: path.path, source: directory.path("replacement.txt").path,
+                           backupDirectory: backup.deletingLastPathComponent().path, stagingDirectory: nil)
     }
 
     @Test func connectionsAreSharedReusedAndReconnected() async throws {
@@ -79,52 +81,38 @@ struct RemoteConnectionsTests {
     /// Staging and backup items are deleted by name, so a name someone else's item already has is never used.
     @Test func hiddenNamesAlreadyInUseAreNeverTakenOrDeleted() async throws {
         let target = try directory.file("data.txt", contents: "original")
-        let part = try directory.file(".foldera-TAKEN.part/payload", contents: "someone else's upload")
-        let old = try directory.file(".foldera-TAKEN.old/payload", contents: "someone else's backup")
+        try directory.file(".foldera-TAKEN.part/payload", contents: "someone else's upload")
+        try directory.file(".foldera-TAKEN.old/payload", contents: "someone else's backup")
         let edit = try local.file("data.txt", contents: "edited")
-        let connections = RemoteConnections(connector: { _ in FakeRemoteFileSystem() }, journal: SwapJournal(defaults: nil))
+        let connections = RemoteConnections(connector: { _ in server }, journal: journal)
         var tokens = ["TAKEN", "FIRST", "TAKEN", "SECOND"]
         connections.uniqueToken = { tokens.removeFirst() }
-        func untouched() throws -> Bool {
-            try String(contentsOf: part, encoding: .utf8) == "someone else's upload"
-                && String(contentsOf: old, encoding: .utf8) == "someone else's backup"
-        }
-
         try await connections.upload(edit, replacing: target.path, on: endpoint) { _ in }
-        #expect(tokens.isEmpty && connections.journal.swaps.isEmpty)
-        #expect(try String(contentsOf: target, encoding: .utf8) == "edited" && untouched())
-        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.url.path).count == 3)
-
-        // A name that stays taken fails the replace instead.
-        connections.uniqueToken = { "TAKEN" }
-        await #expect(throws: RemoteError.alreadyExists("data.txt")) {
-            try await connections.upload(edit, replacing: target.path, on: endpoint) { _ in }
-        }
-        #expect(try untouched())
+        #expect(try tokens.isEmpty && journal.swaps.isEmpty && directory.text("data.txt") == "edited")
+        #expect(try directory.text(".foldera-TAKEN.part/payload") == "someone else's upload")
+        #expect(try directory.text(".foldera-TAKEN.old/payload") == "someone else's backup")
+        #expect(try directory.names().count == 3)
     }
 
-    /// Another client wins the name just as mkdir reaches the server. Failure never grants cleanup rights.
-    @Test(arguments: ["part", "old"])
-    func racingReservationsNeverDeleteSomeoneElsesItems(suffix: String) async throws {
+    /// A name that stays taken fails the replacement, also when another client wins it just as mkdir reaches the server.
+    /// Failure never grants cleanup rights.
+    @Test(arguments: ["part", "old"], [false, true])
+    func namesThatStayTakenFailWithoutDeletingSomeoneElsesItems(suffix: String, racing: Bool) async throws {
         let target = try directory.file("data.txt", contents: "original")
         let edit = try local.file("data.txt", contents: "edited")
-        let occupied = directory.path(".foldera-TAKEN.\(suffix)")
-        let payload = occupied.appendingPathComponent("payload")
-        let server = FakeRemoteFileSystem(beforeMakeDirectory: { path in
-            if path == occupied.path, !FileOperations.exists(occupied) {
-                try FileManager.default.createDirectory(at: occupied, withIntermediateDirectories: false)
-                try Data("other client's data".utf8).write(to: payload)
-            }
+        let occupied = ".foldera-TAKEN.\(suffix)"
+        let takeName: @Sendable () throws -> Void = { [directory] in try directory.file(occupied + "/payload", contents: "other client's data") }
+        if !racing { try takeName() }
+        let server = FakeRemoteFileSystem(beforeMakeDirectory: { [directory] path in
+            if path == directory.path(occupied).path, !FileOperations.exists(directory.path(occupied)) { try takeName() }
         })
-        let connections = RemoteConnections(connector: { _ in server }, journal: SwapJournal(defaults: nil))
+        let connections = RemoteConnections(connector: { _ in server }, journal: journal)
         connections.uniqueToken = { "TAKEN" }
         await #expect(throws: RemoteError.alreadyExists("data.txt")) {
             try await connections.upload(edit, replacing: target.path, on: endpoint) { _ in }
         }
-        #expect(try String(contentsOf: payload, encoding: .utf8) == "other client's data")
-        #expect(try String(contentsOf: target, encoding: .utf8) == "original")
-        #expect(connections.journal.swaps.isEmpty)
-        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.url.path).sorted() == [occupied.lastPathComponent, "data.txt"])
+        #expect(try directory.text(occupied + "/payload") == "other client's data" && directory.text("data.txt") == "original")
+        #expect(try journal.swaps.isEmpty && directory.names() == [occupied, "data.txt"])
     }
 
     @Test func anUnacknowledgedReservationIsNeverClaimedOrCleanedUp() async throws {
@@ -143,28 +131,27 @@ struct RemoteConnectionsTests {
         #expect(try FileManager.default.contentsOfDirectory(atPath: directory.url.path).sorted() == [unknown.lastPathComponent, "data.txt"])
     }
 
-    @Test func privateSwapDirectoriesAreRecoveredAfterRelaunch() async throws {
+    /// The connection is lost for good before the new file's rename, or once it is in place, while the old one is deleted.
+    @Test(arguments: [false, true])
+    func replacementsLeftHalfDoneAreSettledAfterARelaunch(isInPlace: Bool) async throws {
         let preferences = try TestPreferences()
         let target = try directory.file("data.txt", contents: "original")
         let edit = try local.file("data.txt", contents: "edited")
         let first = RemoteConnections(connector: { _ in throw RemoteError.notConnected(endpoint.displayName) },
                                       journal: SwapJournal(defaults: preferences.defaults))
         first.install(server, for: endpoint)
-        server.simulateConnectionDrop("rename", afterCalls: 1, applied: false)
-        await #expect(throws: RemoteError.self) {
-            try await first.upload(edit, replacing: target.path, on: endpoint) { _ in }
-        }
+        server.simulateConnectionDrop(isInPlace ? "removeFile" : "rename", afterCalls: isInPlace ? 0 : 1, applied: false)
+        var failure: Error?
+        do { try await first.upload(edit, replacing: target.path, on: endpoint) { _ in } } catch { failure = error }
+        #expect((failure == nil) == isInPlace && FileOperations.exists(target) == isInPlace)
         let reopened = SwapJournal(defaults: preferences.defaults)
         let pending = try #require(reopened.swaps.first)
-        #expect(pending.backupDirectory != nil && pending.stagingDirectory != nil)
-        #expect(pending.source == pending.staging)
+        #expect(pending.stagingDirectory.map { RemotePath.join($0, "payload") } == pending.source)
         #expect(try String(contentsOfFile: pending.backup, encoding: .utf8) == "original")
-        #expect(!FileOperations.exists(target))
 
         let restored = RemoteConnections(connector: { _ in server.reconnect() }, journal: reopened)
         _ = try await restored.fileSystem(for: endpoint)
-        #expect(try String(contentsOf: target, encoding: .utf8) == "original")
-        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.url.path) == ["data.txt"])
+        #expect(try directory.text("data.txt") == (isInPlace ? "edited" : "original") && directory.names() == ["data.txt"])
         #expect(SwapJournal(defaults: preferences.defaults).swaps.isEmpty)
     }
 
@@ -213,53 +200,13 @@ struct RemoteConnectionsTests {
         #expect(try String(contentsOf: path, encoding: .utf8) == "original")
     }
 
-    @Test(arguments: [false, true])
-    func legacyJournalsKeepAmbiguousBackups(hasStaging: Bool) async throws {
-        let preferences = try TestPreferences()
-        let target = try directory.file("data.txt", contents: "other client's data")
-        let backup = try directory.file(".data.old", contents: "original")
-        let staging = hasStaging ? try directory.file(".data.part", contents: "replacement") : nil
-        let swap = PendingSwap(endpoint: endpoint, path: target.path, backup: backup.path, staging: staging?.path)
-        SwapJournal(defaults: preferences.defaults).add(swap)
-        let reopened = SwapJournal(defaults: preferences.defaults)
-        #expect(reopened.swaps == [swap] && reopened.swaps.first?.source == nil)
-        let connections = RemoteConnections(connector: { _ in FakeRemoteFileSystem() }, journal: reopened)
-        await #expect(throws: RemoteError.replacementConflict(target.path, backup.path)) {
-            _ = try await connections.fileSystem(for: endpoint)
-        }
-        #expect(try String(contentsOf: backup, encoding: .utf8) == "original")
-        #expect(try String(contentsOf: target, encoding: .utf8) == "other client's data")
-        if let staging { #expect(try String(contentsOf: staging, encoding: .utf8) == "replacement") }
-        #expect(SwapJournal(defaults: preferences.defaults).swaps == [swap])
-
-        try FileManager.default.removeItem(at: target)
-        _ = try await connections.fileSystem(for: endpoint)
-        #expect(try String(contentsOf: target, encoding: .utf8) == "original")
-        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.url.path) == ["data.txt"])
-        #expect(SwapJournal(defaults: preferences.defaults).swaps.isEmpty)
-    }
-
-    @Test func legacyUploadsUseTheirStagingPathToConfirmCommit() async throws {
-        let preferences = try TestPreferences()
-        let target = try directory.file("data.txt", contents: "replacement")
-        let backup = try directory.file(".data.old", contents: "original")
-        SwapJournal(defaults: preferences.defaults).add(PendingSwap(endpoint: endpoint, path: target.path,
-            backup: backup.path, staging: directory.path(".data.part").path))
-        let reopened = SwapJournal(defaults: preferences.defaults)
-        let connections = RemoteConnections(connector: { _ in FakeRemoteFileSystem() }, journal: reopened)
-        _ = try await connections.fileSystem(for: endpoint)
-        #expect(try String(contentsOf: target, encoding: .utf8) == "replacement")
-        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.url.path) == ["data.txt"])
-        #expect(SwapJournal(defaults: preferences.defaults).swaps.isEmpty)
-    }
-
     @Test func aSourceInsideTheReplacedDirectoryIsNeverMovedAside() async throws {
         let source = try directory.file("data.txt/data.txt", contents: "replacement")
         try directory.file("data.txt/original.txt", contents: "original")
         let connections = RemoteConnections(connector: { _ in server }, journal: SwapJournal(defaults: nil))
         await #expect(throws: RemoteError.self) {
             try await connections.commit(source.path, to: source.deletingLastPathComponent().path,
-                                         on: endpoint, replacing: true, isStaging: false)
+                                         on: endpoint, replacing: true)
         }
         #expect(try String(contentsOf: source, encoding: .utf8) == "replacement")
         #expect(try String(contentsOf: directory.path("data.txt/original.txt"), encoding: .utf8) == "original")
@@ -270,7 +217,7 @@ struct RemoteConnectionsTests {
     @Test(arguments: [false, true])
     func aConnectionDroppedBySwapSettlementIsReconnectedBeforeAMutation(restore: Bool) async throws {
         if !restore { try directory.file("data.txt", contents: "new") }
-        journal.add(try interruptedSwap(source: directory.path("replacement.txt")))
+        journal.add(try interruptedSwap())
         let dropped = FakeRemoteFileSystem(), replacement = FakeRemoteFileSystem()
         dropped.simulateConnectionDrop(restore ? "rename" : "removeFile", applied: false)
         var attempts = 0
@@ -292,50 +239,33 @@ struct RemoteConnectionsTests {
         #expect(try String(contentsOf: path, encoding: .utf8) == (restore ? "original" : "new"))
     }
 
-    @Test func liveConnectionsSettleNewJournalWorkBeforeUse() async throws {
-        let system = FakeRemoteFileSystem()
-        let connections = RemoteConnections(connector: { _ in throw RemoteError.failed("unexpected login") }, journal: journal)
-        connections.install(system, for: endpoint)
-        journal.add(try interruptedSwap())
-        system.fail("rename", with: RemoteError.failed("permission"))
-        var mutations = 0
-
-        await #expect(throws: RemoteError.failed("permission")) {
-            try await connections.perform(endpoint) { _ in mutations += 1 }
-        }
-        #expect(mutations == 0 && journal.swaps.count == 1)
-        #expect(try String(contentsOf: backup, encoding: .utf8) == "original")
-        try await connections.perform(endpoint) { _ in
-            mutations += 1
-            #expect(journal.swaps.isEmpty)
-            let contents = try String(contentsOf: path, encoding: .utf8)
-            #expect(contents == "original")
-        }
-        #expect(mutations == 1 && !FileManager.default.fileExists(atPath: backup.path))
-    }
-
-    @Test func repeatedRecoveryDropsKeepTheJournalAndBlockMutations() async throws {
-        journal.add(try interruptedSwap())
-        let first = FakeRemoteFileSystem(), second = FakeRemoteFileSystem(), recovered = FakeRemoteFileSystem()
-        first.simulateConnectionDrop("rename", applied: false)
-        second.simulateConnectionDrop("rename", applied: false)
-        var attempts = 0, mutations = 0
+    /// Whether the server refuses on a live connection, or the connection drops twice in a row.
+    @Test(arguments: [false, true])
+    func aFailedRecoveryKeepsTheJournalAndBlocksMutations(dropping: Bool) async throws {
+        let systems = (0..<3).map { _ in FakeRemoteFileSystem() }
+        var signIns = 0, mutations = 0
         let connections = RemoteConnections(connector: { _ in
-            attempts += 1
-            return attempts == 1 ? first : attempts == 2 ? second : recovered
+            signIns += 1
+            return systems[signIns]
         }, journal: journal)
-        await #expect(throws: RemoteError.failed("connection lost")) {
+        connections.install(systems[0], for: endpoint)
+        journal.add(try interruptedSwap()) // after the connection was made: its work is settled before the next use too
+        if dropping {
+            for system in systems.prefix(2) { system.simulateConnectionDrop("rename", applied: false) }
+        } else {
+            systems[0].fail("rename", with: RemoteError.failed("permission"))
+        }
+
+        await #expect(throws: RemoteError.failed(dropping ? "connection lost" : "permission")) {
             try await connections.perform(endpoint) { _ in mutations += 1 }
         }
-        #expect(attempts == 2 && mutations == 0 && journal.swaps.count == 1)
-        #expect(try String(contentsOf: backup, encoding: .utf8) == "original")
+        #expect(try mutations == 0 && journal.swaps.count == 1 && String(contentsOf: backup, encoding: .utf8) == "original")
         try await connections.perform(endpoint) { _ in
             mutations += 1
-            #expect(journal.swaps.isEmpty)
-            let contents = try String(contentsOf: path, encoding: .utf8)
-            #expect(contents == "original")
+            let contents = try directory.text("data.txt")
+            #expect(journal.swaps.isEmpty && contents == "original")
         }
-        #expect(attempts == 3 && mutations == 1)
+        #expect(mutations == 1 && signIns == (dropping ? 2 : 0) && !FileOperations.exists(backup))
     }
 
     @Test func activeSwapsAreNotSettledByConnectionAcquisition() async throws {
@@ -376,15 +306,17 @@ struct RemoteConnectionsTests {
         #expect(elsewhere.url.remoteEndpoint == other)
     }
 
-    @Test func disconnectInvalidatesAnUnfinishedLogin() async throws {
+    /// Disconnecting, or a connection made elsewhere, while a sign-in is under way.
+    @Test(arguments: [false, true])
+    func unfinishedLoginsAreInvalidated(installing: Bool) async throws {
         let started = TestGate(), finish = TestGate()
-        let system = FakeRemoteFileSystem()
+        let late = FakeRemoteFileSystem(), installed = FakeRemoteFileSystem()
         var attempts = 0, requested = false, mutations = 0
         let connections = RemoteConnections { _ in
             attempts += 1
             await started.open()
             await finish.wait() // Deliberately ignores cancellation, like a delayed SSH login.
-            return system
+            return late
         }
         let first = Task { try await connections.fileSystem(for: endpoint) }
         await started.wait()
@@ -393,13 +325,14 @@ struct RemoteConnectionsTests {
             try await connections.perform(endpoint) { _ in mutations += 1 }
         }
         try await eventually { requested }
-        await connections.disconnect(endpoint)
+        if installing { connections.install(installed, for: endpoint) } else { await connections.disconnect(endpoint) }
         await finish.open()
 
         await #expect(throws: CancellationError.self) { _ = try await first.value }
         await #expect(throws: CancellationError.self) { try await second.value }
-        #expect(attempts == 1 && mutations == 0 && connections.connected.isEmpty)
-        #expect(!system.isConnected && system.operations == ["close"], "late connections must be closed, not published")
+        #expect(attempts == 1 && mutations == 0 && connections.connected == (installing ? [endpoint] : []))
+        #expect(!late.isConnected && late.operations == ["close"], "late connections must be closed, not published")
+        if installing { #expect(try await connections.fileSystem(for: endpoint) === installed && installed.isConnected) }
     }
 
     @Test func disconnectDuringRecoveryKeepsTheJournalAndDoesNotReconnect() async throws {
@@ -501,25 +434,6 @@ struct RemoteConnectionsTests {
         #expect(attempts == 0, "a read that was explicitly disconnected must not log in again")
         #expect(connections.connected == (replacing ? [endpoint] : []))
         if replacing { #expect(try await connections.fileSystem(for: endpoint) === current && attempts == 0) }
-    }
-
-    @Test func installingAConnectionInvalidatesAnUnfinishedLogin() async throws {
-        let started = TestGate(), finish = TestGate()
-        let old = FakeRemoteFileSystem(), installed = FakeRemoteFileSystem()
-        let connections = RemoteConnections { _ in
-            await started.open()
-            await finish.wait()
-            return old
-        }
-        let attempt = Task { try await connections.fileSystem(for: endpoint) }
-        await started.wait()
-        connections.install(installed, for: endpoint)
-        await finish.open()
-
-        await #expect(throws: CancellationError.self) { _ = try await attempt.value }
-        #expect(!old.isConnected && old.operations == ["close"])
-        #expect(try await connections.fileSystem(for: endpoint) === installed && installed.isConnected)
-        #expect(connections.connected == [endpoint])
     }
 
     @Test(arguments: [false, true])

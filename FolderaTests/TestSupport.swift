@@ -30,6 +30,11 @@ nonisolated final class TestDirectory: Sendable {
         try Data(contents.utf8).write(to: target)
         return target
     }
+
+    func text(_ name: String) throws -> String { try String(contentsOf: path(name), encoding: .utf8) }
+
+    /// The names of the items in the folder, or in one inside it, sorted.
+    func names(in folder: String = "") throws -> [String] { try FileManager.default.contentsOfDirectory(atPath: path(folder).path).sorted() }
 }
 
 @MainActor

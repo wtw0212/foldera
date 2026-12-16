@@ -56,14 +56,6 @@ struct FileClipboardTests {
         #expect(clipboard.isCut(a) && clipboard.isCut(b) && clipboard.canPaste)
     }
 
-    @Test func completedMoveClearsCutItems() {
-        defer { pasteboard.clearContents() }
-        let clipboard = FileClipboard(pasteboard: pasteboard)
-        clipboard.cut([a])
-        clipboard.finishMove(TransferResult(moved: [(a, b)]), urls: [a], changeCount: pasteboard.changeCount)
-        #expect(clipboard.cutURLs.isEmpty && !clipboard.canPaste)
-    }
-
     @Test func transferCompletionDoesNotClearNewerClipboard() {
         defer { pasteboard.clearContents() }
         let clipboard = FileClipboard(pasteboard: pasteboard)

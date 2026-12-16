@@ -30,7 +30,7 @@ struct FolderaCommands: Commands {
             Button(L10n.text("Open")) { tab?.openSelection() }
                 .keyboardShortcut(.downArrow)
                 .disabled(tab?.hasSelection != true)
-            Button((tab?.selection.count ?? 0) > 1 ? L10n.format("rename.items.menu", tab?.selection.count ?? 0) : L10n.text("Rename")) { tab?.beginRename() }
+            Button(tab?.renameTitle ?? L10n.text("Rename")) { tab?.beginRename() }
                 .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF2FunctionKey)!)), modifiers: [])
                 .disabled(tab?.canRename != true)
             Button(L10n.text("Properties")) { tab?.showProperties() }
