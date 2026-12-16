@@ -252,7 +252,11 @@ final class FileCollectionView: NSCollectionView, FileItemsView {
 
     func itemRow(at point: NSPoint) -> Int? { indexPathForItem(at: point)?.item }
 
-    func itemFrame(row: Int) -> NSRect { layoutAttributesForItem(at: IndexPath(item: row, section: 0))?.frame ?? .zero }
+    func itemFrame(row: Int) -> NSRect {
+        // Asking for an item that isn't there raises an exception; a table answers with an empty frame.
+        guard numberOfSections > 0, (0..<numberOfItems(inSection: 0)).contains(row) else { return .zero }
+        return layoutAttributesForItem(at: IndexPath(item: row, section: 0))?.frame ?? .zero
+    }
 
     func showHover(on row: Int?) {
         for indexPath in indexPathsForVisibleItems() {

@@ -157,6 +157,19 @@ struct HostedViewTests {
         #expect(highlighted().isEmpty && view.trackingAreas.filter { $0.owner === view.hover }.count == 1)
     }
 
+    /// Share in the context menu uses the row it was opened on, and the folder can lose items while the menu is open.
+    @Test(arguments: [false, true])
+    func rowsThatAreGoneHaveNoFrame(icons: Bool) async throws {
+        let directory = try TestDirectory()
+        try directory.file("a.txt")
+        let tab = try await loadedTab(directory.url)
+        let host = TestHost(icons ? AnyView(grid(tab, mode: .largeIcons)) : AnyView(list(tab)))
+        try await eventually { itemsView(in: host, icons: icons)?.nameCell(row: 0) != nil }
+        let view = try #require(itemsView(in: host, icons: icons))
+        #expect(view.itemFrame(row: 0) != .zero)
+        #expect(view.itemFrame(row: -1) == .zero && view.itemFrame(row: 1) == .zero)
+    }
+
     /// The second slow click on a name renames it, unless the selection has changed before the rename starts.
     @Test(arguments: [false, true], [false, true])
     func slowClicksOnANameRenameIt(icons: Bool, selectingAnother: Bool) async throws {
